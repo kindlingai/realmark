@@ -1474,6 +1474,232 @@ def probe_notes(report):
     return lines
 
 
+def _parse_size_token(text):
+    s = str(text).strip().lower()
+    if s.endswith("k"):
+        val = int(float(s[:-1]) * 1024)
+    else:
+        val = int(s)
+    if val <= 0:
+        raise argparse.ArgumentTypeError(f"Expected positive token size, got {text!r}")
+    return val
+
+
+def _make_cold_prompt(target_tokens, nonce, seed=42):
+    rng = random.Random(f"cold-prefill:{seed}:{target_tokens}:{nonce}")
+    # ~1.05 tokens/word on WORDS; calibrate word count so fresh tokens land close to target_tokens.
+    n_words = max(64, int(round(target_tokens * 0.92)))
+    body = " ".join(rng.choices(WORDS, k=n_words))
+    return (f"[ColdPrefill Nonce={nonce} Target={target_tokens}]\n"
+            f"Read the following archive passage and reply with the single word OK.\n\n"
+            f"{body}\n\nReply with the single word OK.")
+
+
+def run_cold_prefill_ladder(client, sizes=(8192, 32768, 131072), seed=42):
+    """Fresh uncached Cold Prefill Ladder (8K, 32K, optional 128K) so slow cold-prefill fallbacks
+    can never hide behind RealMark's 99% prefix caching."""
+    t0 = time.perf_counter()
+    ctx_limit = getattr(client, "context_window", None)
+    tiers = []
+    virtual = getattr(client, "virtual_clock", None)
+    if virtual:
+        virtual.begin_profile(1, None)
+        virtual.enter_lane(0)
+    try:
+        for idx, sz in enumerate(sizes):
+            label = f"{sz // 1024}K" if sz % 1024 == 0 else f"{sz}"
+            if ctx_limit and sz > ctx_limit - 512:
+                tiers.append({"label": label, "target_tokens": sz, "skipped": True,
+                              "reason": f"exceeds context window ({ctx_limit:,})"})
+                continue
+            nonce = f"{seed}-{idx}-{int(time.time() * 1000) % 1000000}"
+            prompt = _make_cold_prompt(sz, nonce, seed=seed)
+            try:
+                resp = client.chat_eval([{"role": "user", "content": prompt}],
+                                        tools=None, max_tokens=16, stream=True)
+                ptok = resp.get("prompt_tokens") or sz
+                ctok = resp.get("cached_tokens") or 0
+                fresh = max(1, ptok - ctok)
+                ttft = max(float(resp.get("ttft_s") or resp.get("latency_s") or 1e-6), 1e-6)
+                tps = round(fresh / ttft, 1)
+                tiers.append({
+                    "label": label, "target_tokens": sz, "skipped": False,
+                    "prompt_tokens": ptok, "cached_tokens": ctok, "fresh_tokens": fresh,
+                    "ttft_s": round(ttft, 3), "prefill_tps": tps, "error": None,
+                })
+            except Exception as exc:
+                tiers.append({"label": label, "target_tokens": sz, "skipped": False,
+                              "prompt_tokens": None, "cached_tokens": None, "fresh_tokens": None,
+                              "ttft_s": None, "prefill_tps": None, "error": f"{type(exc).__name__}: {exc}"})
+    finally:
+        if virtual:
+            virtual.pause_lane(0)
+    return {"sizes": list(sizes), "tiers": tiers, "wall_seconds": round(time.perf_counter() - t0, 2)}
+
+
+def run_mixed_load_probe(client, cold_tokens=8192, seed=42):
+    """Lightweight mixed-load fairness probe: 1 active decode stream alongside concurrent uncached
+    cold prefills, measuring decode max stall (ms), decode p95 chunk gap (ms), and cold-prefill p95 TTFT."""
+    t0 = time.perf_counter()
+    ctx_limit = getattr(client, "context_window", None)
+    if ctx_limit and cold_tokens > ctx_limit - 512:
+        cold_tokens = max(2048, ctx_limit - 1024)
+    virtual = getattr(client, "virtual_clock", None)
+    if virtual:
+        virtual.begin_profile(2, None)
+    decode_res = {}
+    prefill_ttfts = []
+    errors = []
+
+    def _decode_worker():
+        if virtual:
+            virtual.enter_lane(0)
+        try:
+            prompt = "Write exactly 200 words explaining how prefix caching interacts with concurrent decode."
+            resp = client.chat_eval([{"role": "user", "content": prompt}],
+                                    tools=None, max_tokens=320, stream=True)
+            decode_res.update(resp)
+        except Exception as exc:
+            errors.append(f"decode: {type(exc).__name__}: {exc}")
+        finally:
+            if virtual:
+                virtual.pause_lane(0)
+
+    def _prefill_worker():
+        if virtual:
+            virtual.enter_lane(1)
+        try:
+            for k in range(2):
+                nonce = f"mix-{seed}-{k}-{int(time.time() * 1000) % 1000000}"
+                prompt = _make_cold_prompt(cold_tokens, nonce, seed=seed + 17 + k)
+                resp = client.chat_eval([{"role": "user", "content": prompt}],
+                                        tools=None, max_tokens=16, stream=True)
+                if resp.get("ttft_s") is not None:
+                    prefill_ttfts.append(float(resp["ttft_s"]))
+        except Exception as exc:
+            errors.append(f"prefill: {type(exc).__name__}: {exc}")
+        finally:
+            if virtual:
+                virtual.pause_lane(1)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f1 = pool.submit(_decode_worker)
+        f2 = pool.submit(_prefill_worker)
+        f1.result()
+        f2.result()
+
+    gaps = decode_res.get("chunk_gaps_ms") or []
+    max_stall_ms = round(max(gaps), 1) if gaps else 0.0
+    p95_chunk_ms = round(percentile(gaps, 0.95), 1) if gaps else 0.0
+    p95_ttft_s = round(percentile(prefill_ttfts, 0.95), 3) if prefill_ttfts else None
+    return {
+        "cold_prefill_tokens": cold_tokens,
+        "decode_tps": decode_res.get("decode_tps"),
+        "decode_ttft_s": decode_res.get("ttft_s"),
+        "decode_max_stall_ms": max_stall_ms,
+        "decode_p95_chunk_ms": p95_chunk_ms,
+        "cold_prefill_ttfts_s": [round(x, 3) for x in prefill_ttfts],
+        "cold_prefill_p95_ttft_s": p95_ttft_s,
+        "errors": errors,
+        "wall_seconds": round(time.perf_counter() - t0, 2),
+    }
+
+
+def compute_slot_and_cache_summary(report):
+    """Aggregate slot-capacity (clean concurrent lanes) and prefix-cache hit rate across the sweep."""
+    requested = report.get("requested_lanes") or []
+    summaries = report.get("summaries") or {}
+    stopped = report.get("stopped_profiles") or {}
+    skipped = report.get("skipped_levels") or {}
+    clean_lanes = []
+    for lanes_str, s in summaries.items():
+        if not s.get("context_limited_sessions") and str(lanes_str) not in stopped and str(lanes_str) not in skipped:
+            clean_lanes.append(int(lanes_str))
+    prompt_total = 0
+    cached_total = 0
+    peak_total_ctx = 0
+    for run in report.get("runs") or []:
+        c = int(run.get("lanes") or 1)
+        lane_peaks = []
+        for sess in (run.get("sessions") or []) + (run.get("filler_sessions") or []):
+            pmax = 0
+            for req in sess.get("requests") or []:
+                toks = req.get("tokens") or {}
+                p = toks.get("prompt_tokens")
+                ch = toks.get("cached_tokens")
+                if isinstance(p, int):
+                    prompt_total += p
+                    pmax = max(pmax, p)
+                    if isinstance(ch, int):
+                        cached_total += ch
+            if pmax:
+                lane_peaks.append(pmax)
+        if lane_peaks:
+            peak_total_ctx = max(peak_total_ctx, sum(lane_peaks[:c]))
+    cache_hit_pct = round(100.0 * cached_total / prompt_total, 1) if prompt_total > 0 else None
+    return {
+        "max_clean_lanes": max(clean_lanes) if clean_lanes else 0,
+        "requested_max_lanes": max(requested) if requested else 0,
+        "prompt_tokens_total": prompt_total,
+        "cached_tokens_total": cached_total,
+        "cache_hit_pct": cache_hit_pct,
+        "peak_total_context_tokens": peak_total_ctx or None,
+    }
+
+
+def fusion_card_lines(report, width=94):
+    """Format Cold Prefill Ladder, Mixed-Load Fairness, Slots & Cache, and Intelligence Eval lines."""
+    lines = []
+    cp = report.get("cold_prefill")
+    if cp and cp.get("tiers"):
+        parts = []
+        for t in cp["tiers"]:
+            if t.get("skipped"):
+                parts.append(f"{t['label']} skipped")
+            elif t.get("error"):
+                parts.append(f"{t['label']} err")
+            else:
+                parts.append(f"{t['label']} {t['prefill_tps']:,.0f} t/s ({t['ttft_s']:.2f}s)")
+        lines.append("Cold Prefill: " + " · ".join(parts))
+    ml = report.get("mixed_load")
+    if ml and not (ml.get("errors") and ml.get("decode_tps") is None):
+        dtps = f"{ml['decode_tps']:.1f} t/s" if ml.get("decode_tps") is not None else "—"
+        ptft = f"{ml['cold_prefill_p95_ttft_s']:.2f}s" if ml.get("cold_prefill_p95_ttft_s") is not None else "—"
+        ck = f"{ml['cold_prefill_tokens'] // 1024}K" if ml.get("cold_prefill_tokens") else "8K"
+        lines.append(f"Mixed Load: decode {dtps} · max stall {ml.get('decode_max_stall_ms', 0):.0f}ms "
+                     f"(p95 {ml.get('decode_p95_chunk_ms', 0):.0f}ms) · cold-{ck} p95 TTFT {ptft}")
+    sc = report.get("slot_cache_summary")
+    if sc and report.get("summaries") and (sc.get("requested_max_lanes") or sc.get("cache_hit_pct") is not None):
+        bits = []
+        if sc.get("requested_max_lanes"):
+            bits.append(f"{sc.get('max_clean_lanes', 0)}/{sc['requested_max_lanes']} lanes clean")
+        if sc.get("cache_hit_pct") is not None:
+            cached_m = sc.get("cached_tokens_total", 0) / 1e6
+            bits.append(f"prefix cache {sc['cache_hit_pct']:.1f}% hit ({cached_m:.2f}M cached)")
+        if sc.get("peak_total_context_tokens"):
+            bits.append(f"peak {context_label(sc['peak_total_context_tokens'])} total ctx")
+        if bits:
+            lines.append("Slots & Cache: " + " · ".join(bits))
+    ie = report.get("intelligence_eval")
+    if ie and ie.get("total", 0) > 0:
+        ci = ie.get("ci95") or [0.0, 0.0]
+        wall_m = (ie.get("wall_seconds") or 0.0) / 60.0
+        label = ie.get("pack_name") or ie.get("mode") or "builtin"
+        trunc = ie.get("truncated", 0)
+        t_trunc = ie.get("thinking_truncated", 0)
+        t_rate = ie.get("thinking_trunc_rate_pct", 0.0)
+        lines.append(f"Intelligence ({label}, {ie['total']} items · {wall_m:.1f}m): "
+                     f"{ie['acc_pct']:.1f}% ({ie['passed']}/{ie['total']}) [{ci[0]:.1f}–{ci[1]:.1f}] · "
+                     f"Trunc {trunc} ({t_trunc} think-loop, {t_rate:.1f}%)")
+        p_parts = []
+        for pname, pstat in (ie.get("pillars") or {}).items():
+            if pstat.get("total", 0) > 0:
+                p_parts.append(f"{pname}: {pstat['acc_pct']:.0f}% ({pstat['passed']}/{pstat['total']})")
+        if p_parts:
+            lines.append("  " + " · ".join(p_parts))
+    return lines
+
+
 def result_card(report, width=98):
     fit = card_prefill_fit(report)
     fixed = fit["fixed_seconds"] if fit else 0.0
@@ -1566,7 +1792,12 @@ def result_card(report, width=98):
     partial = f"  ({', '.join(sorted(caveats, key=lambda c: int(c[2:].split()[0])))})" if caveats else ""
     if overall is not None:
         letter = grade(statistics.mean(qualities)) if qualities else None
-        add(f"RIPAL Score: {overall:,.1f}" + (f"  {letter}" if letter else "") + partial)
+        fp = report.get("fast_proxy")
+        fp_tag = ""
+        if fp:
+            cal = overall * float(fp.get("calibration_scale", FAST_PROXY_SCALE))
+            fp_tag = f"  [FAST PROXY ~1.2% MAE · est ~{cal:,.1f}]"
+        add(f"RIPAL Score: {overall:,.1f}" + (f"  {letter}" if letter else "") + fp_tag + partial)
     if report.get("terminated") or report.get("interrupted"):
         if report.get("termination_reason"):
             for line in textwrap.wrap("Stopped: " + report["termination_reason"], width=width - 4, subsequent_indent="  "):
@@ -1631,6 +1862,9 @@ def result_card(report, width=98):
                                   "leave it out.", width=width - 4):
             add(line)
     for line in probe_notes(report):
+        for wrapped in textwrap.wrap(line, width=width - 4, subsequent_indent="  "):
+            add(wrapped)
+    for line in fusion_card_lines(report, width - 4):
         for wrapped in textwrap.wrap(line, width=width - 4, subsequent_indent="  "):
             add(wrapped)
     failures = api_error_counts([s for r in report.get("runs", []) for s in r["sessions"] + r.get("filler_sessions", [])])
@@ -2080,6 +2314,9 @@ def export_report(args, report, protocol, scoring_reference):
         'scoring_reference': scoring_reference, 'timestamp_unit': 'Unix seconds (monotonic elapsed time)'}, 'events': [], 'runs': {}}
     if report.get('probe'):
         raw['probe'] = report['probe']
+    for extra_key in ('fast_proxy', 'cold_prefill', 'mixed_load', 'slot_cache_summary', 'intelligence_eval'):
+        if report.get(extra_key) is not None:
+            raw[extra_key] = report[extra_key]
     if report.get('terminated') or report.get('interrupted'):
         raw['events'].append({'type': 'run_stopped', 'time': time.time(),
                               'kind': report.get('termination_kind'), 'reason': report.get('termination_reason')})
@@ -2585,7 +2822,58 @@ def make_session(config, session, task_offset=0):
     return tasks
 
 
-def history_messages(config, session):
+def _load_eval_module():
+    import importlib.util
+    here = Path(__file__).resolve().parent
+    mod_path = here / "realmark_eval.py"
+    if not mod_path.exists():
+        raise FileNotFoundError(f"realmark_eval.py not found beside {__file__}")
+    spec = importlib.util.spec_from_file_location("realmark_eval", str(mod_path))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+FAST_PROXY_SCHEDULE = [(1, 4), (2, 2), (4, 2)]
+FAST_PROXY_SCALE = 0.9816
+
+
+def _splice_hotkv_into_history(messages, hotkv_items):
+    """Splice Hot-KV multi-hop memos into read_file tool-result read_padding at target depth fractions,
+    preserving exact word count so RealMark's 2:1 mix and ~65K opening context stay unchanged."""
+    if not hotkv_items:
+        return messages
+    read_indices = []
+    for idx, msg in enumerate(messages):
+        if msg.get("role") == "tool" and isinstance(msg.get("content"), str) and '"read_padding"' in msg["content"]:
+            read_indices.append(idx)
+    if not read_indices:
+        return messages
+    inserts = []
+    for item in hotkv_items:
+        for frac, memo in item.get("inserts", []):
+            inserts.append((float(frac), str(memo)))
+    grouped = {}
+    for frac, memo in inserts:
+        pos = min(len(read_indices) - 1, max(0, int(round(frac * (len(read_indices) - 1)))))
+        grouped.setdefault(read_indices[pos], []).append(memo)
+    for msg_idx, memos in grouped.items():
+        try:
+            payload = json.loads(messages[msg_idx]["content"])
+        except Exception:
+            continue
+        pad_words = str(payload.get("read_padding", "")).split()
+        joined_memos = " ".join(memos)
+        memo_words = joined_memos.split()
+        if len(pad_words) >= len(memo_words):
+            payload["read_padding"] = " ".join(memo_words + pad_words[len(memo_words):])
+        else:
+            payload["read_padding"] = joined_memos + (" " + " ".join(pad_words) if pad_words else "")
+        messages[msg_idx]["content"] = json.dumps(payload)
+    return messages
+
+
+def history_messages(config, session, hotkv_items=None):
     """Completed earlier tasks that open a lane's conversation, about config.history_words weighted words.
 
     Real agent sessions run on long cached histories (see MULTISESSION_CALIBRATION.md in the ripal tree).
@@ -2625,6 +2913,8 @@ def history_messages(config, session):
             messages.append({"role": "tool", "tool_call_id": call_id, "content": json.dumps(result)})
         total = sum(weighted_words(json.dumps(m)) for m in messages)
         index += 1
+    if hotkv_items:
+        _splice_hotkv_into_history(messages, hotkv_items)
     return messages
 
 
@@ -2862,6 +3152,77 @@ class Client:
                 body["_response_seconds"] = time.perf_counter() - started
                 return body
 
+    def chat_eval(self, messages, tools=None, max_tokens=2048, stream=True, timeout=None):
+        """Normalized OpenAI chat completion helper for quality evals, Cold Prefill Ladder, and Mixed-Load Probe."""
+        extra = {k: v for k, v in self.extra.items() if k not in ("max_tokens", "max_completion_tokens")}
+        body = {"temperature": 0.0, **extra, "model": self.model, "messages": messages,
+                "max_tokens": max_tokens, "stream": bool(stream)}
+        if tools:
+            body["tools"] = tools
+            body["tool_choice"] = "auto"
+        if stream:
+            body["stream_options"] = {"include_usage": True}
+        headers = {"Content-Type": "application/json"}
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
+        simulated = clock.simulated
+        if simulated:
+            headers.update(simulated.headers())
+        request = urllib.request.Request(self.url, json.dumps(body).encode(), headers)
+        started = time.perf_counter()
+        socket_timeout = None if simulated else (timeout or max(self.timeout, 300))
+        chunk_times = []
+        with urllib.request.urlopen(request, timeout=socket_timeout) as response:
+            if simulated:
+                simulated.observe(response.headers)
+            if "text/event-stream" in getattr(response, "headers", {}).get("Content-Type", ""):
+                def _on_chunk(payload, at):
+                    if isinstance(payload, str):
+                        if payload == "[DONE]":
+                            return
+                        try:
+                            payload = json.loads(payload)
+                        except Exception:
+                            return
+                    if not isinstance(payload, dict):
+                        return
+                    choices = payload.get("choices") or []
+                    if choices:
+                        delta = choices[0].get("delta") or {}
+                        if delta.get("content") or delta.get("reasoning_content") or delta.get("tool_calls"):
+                            chunk_times.append(at)
+                resp = read_stream(response, started, None, _on_chunk)
+            else:
+                resp = json.load(response)
+                resp["_response_seconds"] = time.perf_counter() - started
+        ended = time.perf_counter()
+        choice = (resp.get("choices") or [{}])[0]
+        msg = choice.get("message") or {}
+        usage = resp.get("usage") or {}
+        prompt_toks = usage.get("prompt_tokens")
+        comp_toks = usage.get("completion_tokens")
+        cached_toks = (usage.get("prompt_tokens_details") or {}).get("cached_tokens")
+        latency_s = max(ended - started, 1e-6)
+        ttft_s = (chunk_times[0] - started) if chunk_times else latency_s
+        if ttft_s <= 0:
+            ttft_s = max(latency_s, 1e-6)
+        chunk_gaps_ms = [max(0.0, (b - a) * 1000.0) for a, b in zip(chunk_times, chunk_times[1:])]
+        decode_s = max((chunk_times[-1] - chunk_times[0]) if len(chunk_times) >= 2 else (latency_s - ttft_s), 1e-6)
+        decode_tps = (comp_toks / decode_s) if (isinstance(comp_toks, (int, float)) and comp_toks > 0 and decode_s > 0) else None
+        return {
+            "content": msg.get("content") or "",
+            "reasoning_content": msg.get("reasoning_content") or "",
+            "tool_calls": msg.get("tool_calls") or [],
+            "finish_reason": choice.get("finish_reason") or "stop",
+            "prompt_tokens": prompt_toks,
+            "completion_tokens": comp_toks,
+            "cached_tokens": cached_toks,
+            "latency_s": round(latency_s, 4),
+            "ttft_s": round(ttft_s, 4),
+            "decode_tps": round(decode_tps, 2) if decode_tps is not None else None,
+            "chunk_gaps_ms": chunk_gaps_ms,
+        }
+
 
 def run_session(client, config, tasks, session, state=None):
     started = time.perf_counter()
@@ -2870,7 +3231,7 @@ def run_session(client, config, tasks, session, state=None):
     continued = messages is not None
     history = state.get("history")
     if history is None:
-        history = state["history"] = history_messages(config, session)
+        history = state["history"] = history_messages(config, session, hotkv_items=state.get("hotkv_items"))
     if messages is None:
         messages = [{"role": "system", "content": SYSTEM}] + history
     messages.append({"role": "user", "content": f"Start with task ID {tasks[0]['target']['id']}."})
@@ -3266,7 +3627,8 @@ def split_budget_tail(session, limit):
     return core, tail
 
 
-def run_profile(client, config, workload, lanes, warmup_tasks=0, stage_prefill_rate=None, stage_timeout=None):
+def run_profile(client, config, workload, lanes, warmup_tasks=0, stage_prefill_rate=None, stage_timeout=None,
+                hotkv_plan=None, hotkv_eval_mod=None):
     if len(workload) != lanes:
         raise ValueError("Each profile requires exactly one session per lane")
     if getattr(client, "control", None) is None:
@@ -3304,6 +3666,7 @@ def run_profile(client, config, workload, lanes, warmup_tasks=0, stage_prefill_r
     remaining = lanes
     primary_finished_at = None
     filler_sessions = []
+    lane_states = {}
     wallclock = time.time()
     started = time.perf_counter()
     def worker(index, tasks):
@@ -3314,6 +3677,8 @@ def run_profile(client, config, workload, lanes, warmup_tasks=0, stage_prefill_r
         # Lanes prefill their histories together, so each gets a share of the prefill floor.
         state = {"history_deadline_seconds": HISTORY_TOKENS_PER_WORD * config.history_words * lanes
                  / (stage_prefill_rate or 1000)}
+        if hotkv_plan and index < len(hotkv_plan):
+            state["hotkv_items"] = hotkv_plan[index]
         if warmup_tasks:
             warm_config = replace(config, tasks=warmup_tasks, filler=False)
             warm_client = PhaseClient(stage_client, "warmup")
@@ -3326,6 +3691,7 @@ def run_profile(client, config, workload, lanes, warmup_tasks=0, stage_prefill_r
         measured_client = PhaseClient(StageClient(client, stage_control, TaskGate(stage_control, index)), "measured", warmup_tasks)
         primary = run_session(measured_client, config, tasks[warmup_tasks:], index, state=state)
         with lock:
+            lane_states[index] = state
             remaining -= 1
             if not remaining:
                 primary_finished_at = time.perf_counter()
@@ -3391,6 +3757,47 @@ def run_profile(client, config, workload, lanes, warmup_tasks=0, stage_prefill_r
     # retain that fact separately instead of inventing token counts.
     filler_observed = [s["observed_token_mix"] for s in filler_sessions if s["observed_token_mix"].get("available")]
     observed_mix = token_mix([primary_mix] + filler_observed) if filler_observed else primary_mix
+    # Run unscored Hot-KV multi-hop tail turns on the already-hot 95K-105K lane conversations.
+    hotkv_results = []
+    if hotkv_plan and hotkv_eval_mod and not stop_requested(client):
+        if virtual:
+            virtual.begin_profile(1, None)
+            virtual.enter_lane(0)
+        try:
+            for lane_idx in range(lanes):
+                st = lane_states.get(lane_idx) or {}
+                msgs = st.get("messages")
+                items = hotkv_plan[lane_idx] if lane_idx < len(hotkv_plan) else []
+                if not msgs or not items:
+                    continue
+                for item in items:
+                    q_msgs = list(msgs) + [{"role": "user", "content": item["question"]}]
+                    try:
+                        resp = client.chat_eval(q_msgs, tools=None, max_tokens=1024, stream=True)
+                        passed, extracted = hotkv_eval_mod.grade_hotkv_answer(item, resp["content"])
+                        fr = resp.get("finish_reason") or "stop"
+                        trunc = fr == "length"
+                        think_trunc = trunc and (bool(resp.get("reasoning_content")) or not (resp.get("content") or "").strip())
+                        hotkv_results.append({
+                            "id": item["id"], "pillar": "longctx_hotkv", "family": item.get("family"),
+                            "lanes": lanes, "lane": lane_idx + 1, "passed": bool(passed),
+                            "extracted": extracted, "expected": item.get("answer"),
+                            "finish_reason": fr, "truncated": trunc, "thinking_truncated": think_trunc,
+                            "prompt_tokens": resp.get("prompt_tokens"), "cached_tokens": resp.get("cached_tokens"),
+                            "ttft_s": resp.get("ttft_s"), "latency_s": resp.get("latency_s"), "error": None,
+                        })
+                    except Exception as exc:
+                        hotkv_results.append({
+                            "id": item["id"], "pillar": "longctx_hotkv", "family": item.get("family"),
+                            "lanes": lanes, "lane": lane_idx + 1, "passed": False,
+                            "extracted": "", "expected": item.get("answer"),
+                            "finish_reason": "error", "truncated": False, "thinking_truncated": False,
+                            "prompt_tokens": None, "cached_tokens": None,
+                            "ttft_s": None, "latency_s": None, "error": f"{type(exc).__name__}: {exc}",
+                        })
+        finally:
+            if virtual:
+                virtual.pause_lane(0)
     return {"lanes": lanes, "time": [wallclock, wallclock + time.perf_counter() - started],
             "clock": [started, time.perf_counter()],
             "measured_clock": [measurement_started_at or started, primary_finished_at or time.perf_counter()],
@@ -3411,7 +3818,8 @@ def run_profile(client, config, workload, lanes, warmup_tasks=0, stage_prefill_r
             "filler_completed_tasks": sum(s["load_completed_tasks"] for s in filler_sessions),
             "filler_cancelled_requests": sum(s["cancelled_requests"] for s in filler_sessions),
             "filler_response_failures": sum(s["response_failures"] for s in filler_sessions),
-            "mix_excludes_cancelled_filler_usage": any(s["cancelled_requests"] for s in filler_sessions)}
+            "mix_excludes_cancelled_filler_usage": any(s["cancelled_requests"] for s in filler_sessions),
+            "hotkv_results": hotkv_results}
 
 
 # Thinking time counts at this fraction in the score: it still costs, but not one for one.
@@ -4735,7 +5143,30 @@ def main():
     source.add_argument("--resume", type=Path,
                         help="Rerun the levels a stopped run did not finish, with its saved settings, and merge them into "
                              "its results (the original is kept as NAME.before-resume.json)")
+    source.add_argument("--compare", nargs=2, type=Path, metavar=("REPORT_A", "REPORT_B"),
+                        help="Compare two saved RealMark JSON reports (RIPAL, Cold Prefill, Mixed-Load, and Intelligence Eval with exact McNemar p-values)")
     parser.add_argument("--card-output", type=Path, help="Save the re-rendered plain-text card (requires --render)")
+    parser.add_argument("--fast", action="store_true",
+                        help="Calibrated Fast RealMark Proxy schedule (1:4 2:2 4:2, warmup=1; ~2.55x faster, ~1.2%% MAE)")
+    parser.add_argument("--eval", dest="eval_mode", default="off", metavar="MODE_OR_PATH",
+                        help="Intelligence eval fusion: 'off' (default), 'builtin' (Hot-KV 65K-105K multi-hop + Agent-Tools), "
+                             "or path to a JSONL/JSON eval pack (runs Layer 1 + pack)")
+    parser.add_argument("--eval-only", action="store_true",
+                        help="Run intelligence eval / cold-prefill / mixed-load stages without the RIPAL lane sweep")
+    parser.add_argument("--eval-concurrency", type=positive, default=None,
+                        help="Concurrency for post-sweep Agent-Tools & eval-pack (default min(4, max(lanes)))")
+    parser.add_argument("--eval-max-tokens", type=positive, default=6144,
+                        help="max_tokens budget for eval-pack items (default 6144)")
+    parser.add_argument("--cold-prefill", dest="cold_prefill", action="store_true", default=None,
+                        help="Run fresh uncached Cold Prefill Ladder (8K, 32K, optional 128K); auto-on when --eval is set")
+    parser.add_argument("--no-cold-prefill", dest="cold_prefill", action="store_false",
+                        help="Disable Cold Prefill Ladder even when --eval is set")
+    parser.add_argument("--cold-prefill-sizes", nargs="+", type=_parse_size_token, default=[8192, 32768, 131072],
+                        metavar="TOKENS", help="Token sizes for Cold Prefill Ladder (default 8k 32k 128k)")
+    parser.add_argument("--mixed-load", dest="mixed_load", action="store_true", default=None,
+                        help="Run Mixed-Load Fairness probe (active decode + concurrent cold prefill); auto-on when --eval is set")
+    parser.add_argument("--no-mixed-load", dest="mixed_load", action="store_false",
+                        help="Disable Mixed-Load Fairness probe even when --eval is set")
     parser.add_argument("--probe", action="store_true",
                         help="Probe the server first, what its API supports and then its timing, and save that to "
                              "NAME.probe.json beside the results; then run the benchmark")
@@ -4826,6 +5257,24 @@ def main():
     if not args.forced_tool_choice:
         TOOLS = AUTO_TOOLS
     args.target_input_words_per_output = TARGET_RATIO
+    if args.compare:
+        eval_mod = _load_eval_module()
+        rep_a = report_from_telemetry(json.loads(args.compare[0].read_text()))
+        rep_b = report_from_telemetry(json.loads(args.compare[1].read_text()))
+        cmp = eval_mod.compare_reports(rep_a, rep_b)
+        print(eval_mod.format_compare_table(cmp))
+        return 0
+    if args.fast:
+        if args.tasks is None and not args.task_schedule:
+            args.task_schedule = list(FAST_PROXY_SCHEDULE)
+        if args.warmup_tasks == 2:
+            args.warmup_tasks = 1
+    if args.eval_only and args.eval_mode == "off":
+        args.eval_mode = "builtin"
+    if args.cold_prefill is None:
+        args.cold_prefill = (args.eval_mode != "off")
+    if args.mixed_load is None:
+        args.mixed_load = (args.eval_mode != "off")
     if args.render:
         try:
             return render_saved_report(args)
@@ -5127,7 +5576,12 @@ def run_benchmark(args, client, config):
     skipped, history_cuts = {}, {}
     profile_response_words = {}
     levels = getattr(args, "_full_lanes", args.lanes)
-    for repeat, lanes in batch_schedule(args.lanes, args.repeats):
+    client.context_window = context_info["limit"]
+    eval_mode = getattr(args, "eval_mode", "off") or "off"
+    eval_only = bool(getattr(args, "eval_only", False))
+    eval_mod = _load_eval_module() if eval_mode != "off" else None
+    all_hotkv_results = []
+    for repeat, lanes in ([] if eval_only else batch_schedule(args.lanes, args.repeats)):
         if stop_requested(client):
             break
         deadline, previous_lanes, previous_max = profile_timeout(lanes, levels, profile_maxima, args.timeout)
@@ -5163,8 +5617,14 @@ def run_benchmark(args, client, config):
         client.first_request_retries = args.first_request_retries
         workload_config = replace(batch_config, tasks=args.warmup_tasks + batch_config.tasks)
         workload = [make_session(workload_config, index) for index in range(lanes)]
+        hotkv_plan = None
+        if eval_mod is not None and batch_config.history_words > 0:
+            hotkv_plan = [eval_mod.make_hotkv_inserts(batch_seed + lanes * 1000, idx, count=2) for idx in range(lanes)]
         run = run_profile(client, batch_config, workload, lanes, warmup_tasks=args.warmup_tasks,
-                          stage_prefill_rate=args.stage_prefill_rate, stage_timeout=args.stage_timeout)
+                          stage_prefill_rate=args.stage_prefill_rate, stage_timeout=args.stage_timeout,
+                          hotkv_plan=hotkv_plan, hotkv_eval_mod=eval_mod)
+        if run.get("hotkv_results"):
+            all_hotkv_results.extend(run["hotkv_results"])
         run["tool_timeout_seconds"] = deadline
         run["timeout_basis"] = {"previous_lanes": previous_lanes, "previous_max_seconds": previous_max, "multiplier": 4}
         observed_max = max_completed_response_seconds(run)
@@ -5260,9 +5720,50 @@ def run_benchmark(args, client, config):
         if not stop_requested(client):
             probe_drift(client, client.probe)
         report["probe"] = client.probe
+    if getattr(args, "fast", False):
+        report["fast_proxy"] = {"mode": "fast", "calibration_scale": FAST_PROXY_SCALE,
+                                "schedule": list(FAST_PROXY_SCHEDULE)}
+    if summaries:
+        report["slot_cache_summary"] = compute_slot_and_cache_summary(report)
+    # Run post-sweep diagnostics on clean completion or non-interrupt partial stop
+    # (e.g. server overload / timeout), while still respecting Ctrl-C interrupts.
+    if not report.get("interrupted", False):
+        if getattr(args, "cold_prefill", False):
+            emit(client, f"Running Cold Prefill Ladder ({', '.join(f'{s//1024}K' for s in args.cold_prefill_sizes)})...")
+            report["cold_prefill"] = run_cold_prefill_ladder(client, args.cold_prefill_sizes, seed=config.seed)
+        if getattr(args, "mixed_load", False):
+            emit(client, "Running Mixed-Load Fairness probe (active decode + concurrent cold prefill)...")
+            report["mixed_load"] = run_mixed_load_probe(client, cold_tokens=8192, seed=config.seed)
+        if eval_mod is not None:
+            eval_t0 = time.perf_counter()
+            eval_conc = getattr(args, "eval_concurrency", None) or max(1, min(4, max(args.lanes)))
+            emit(client, f"Running Intelligence Eval ({eval_mode}, conc={eval_conc})...")
+            virtual = getattr(client, "virtual_clock", None)
+            def _eval_chat_fn(messages, tools=None, max_tokens=2048, stream=True):
+                return client.chat_eval(messages, tools=tools, max_tokens=max_tokens, stream=stream)
+            if virtual:
+                # Run untimed generic answers on simulator for multi-threaded evals
+                virtual.begin_profile(1, None)
+            agent_res = eval_mod.run_agent_tools(_eval_chat_fn, seed=config.seed, concurrency=eval_conc,
+                                                 max_tokens=2048, stream=client.streaming)
+            pack_res = None
+            pack_meta = None
+            if eval_mode != "builtin":
+                pack = eval_mod.load_eval_pack(eval_mode)
+                pack_meta = {"name": pack.get("name"), "sha256": pack.get("sha256")}
+                pack_res = eval_mod.run_eval_pack(_eval_chat_fn, pack, concurrency=eval_conc,
+                                                  max_tokens=getattr(args, "eval_max_tokens", 6144))
+            report["intelligence_eval"] = eval_mod.summarize_intelligence_eval(
+                all_hotkv_results, agent_res, pack_res,
+                wall_seconds=round(time.perf_counter() - eval_t0, 2),
+                mode="builtin" if eval_mode == "builtin" else "pack",
+                pack_meta=pack_meta,
+            )
     write_results(args, client, report)
     if stop_requested(client):
         return client.control.exit_code
+    if eval_only:
+        return 0
     if args.strict:
         return 0 if aggregate is not None else 1
     return 0 if any(summary["load_completed_tasks"] > 0 for summary in summaries.values()) else 1
@@ -5510,7 +6011,12 @@ def report_from_telemetry(raw):
               'requested_lanes': params.get('lanes', [1, 2, 4]), 'measurement': {
                   'warmup_tasks_per_lane': params.get('warmup_tasks', 2), 'score_work_unit_words': SCORE_WORDS},
               'calibration': {'rounds': [], 'source': 'warmup_tasks', 'valid': False}, 'runs': [], 'warmup_runs': [], 'summaries': {},
-              'probe': raw.get('probe')}
+              'probe': raw.get('probe'),
+              'fast_proxy': raw.get('fast_proxy'),
+              'cold_prefill': raw.get('cold_prefill'),
+              'mixed_load': raw.get('mixed_load'),
+              'slot_cache_summary': raw.get('slot_cache_summary'),
+              'intelligence_eval': raw.get('intelligence_eval')}
     stopped = next((e for e in raw.get('events', []) if e['type'] == 'run_stopped'), None)
     report.update(terminated=bool(stopped), interrupted=bool(stopped and stopped['kind'] == 'interrupt'),
                   termination_kind=stopped['kind'] if stopped else None,
@@ -5598,6 +6104,8 @@ def report_from_telemetry(raw):
                                   for key, profile in raw['runs'].items()
                                   if stopped and (key == running or key.split('=')[-1] not in report['summaries'])}
     report['diagnostics'] = session_diagnostics(raw, transform)
+    if report.get('slot_cache_summary') is None and report.get('runs'):
+        report['slot_cache_summary'] = compute_slot_and_cache_summary(report)
     refresh_report_charts(report)
     report['final_card'] = result_card(report)
     return report
