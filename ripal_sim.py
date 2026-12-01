@@ -51,6 +51,8 @@ KNOBS = [
     ("runaway", "0", "chance an answer runs on until max_tokens"),
     ("malformed", "0", "chance a tool call's arguments are cut short, so they are not valid JSON"),
     ("cache_miss", "0", "chance a request finds nothing in the prefix cache"),
+    ("eval_error", "0", "chance an intelligence eval item returns a wrong answer"),
+    ("eval_trunc", "0", "chance an intelligence eval item hits max_tokens in a thinking loop"),
 ]
 # A run draws these once.
 STATIC_KNOBS = [
@@ -592,27 +594,48 @@ class GenericModel:
         limit = int(request.get("max_completion_tokens") or request.get("max_tokens") or 2048)
         message = {"role": "assistant", "content": None}
         tool_choice = request.get("tool_choice")
+        eval_trunc_hit = False
         if tools and tool_choice != "none":
             names = [t["function"]["name"] for t in tools]
-            name = tool_choice["function"]["name"] if isinstance(tool_choice, dict) else names[0]
-            tool = next(t for t in tools if t["function"]["name"] == name)
-            text = json.dumps(self._arguments(tool, messages, number), ensure_ascii=False)
+            agent_call = self._solve_agent_tools(names, messages, chance("eval_error"))
+            if agent_call is not None:
+                name, args_obj = agent_call
+                text = json.dumps(args_obj, ensure_ascii=False)
+            else:
+                name = tool_choice["function"]["name"] if isinstance(tool_choice, dict) else names[0]
+                tool = next(t for t in tools if t["function"]["name"] == name)
+                text = json.dumps(self._arguments(tool, messages, number), ensure_ascii=False)
             if chance("malformed"):
                 text = text[:max(1, len(text) // 2)]
             message["tool_calls"] = [{"id": call_id, "type": "function", "function": {"name": name, "arguments": text}}]
             finish = "tool_calls"
         else:
+            last_text = str((messages[-1] if messages else {}).get("content", ""))
             # "Write exactly N words" asks for a long reply, which gives a client something to time decode on.
-            asked = re.search(r"Write exactly (\d+) words", str((messages[-1] if messages else {}).get("content", "")))
+            asked = re.search(r"Write exactly (\d+) words", last_text)
             if asked:
                 rng = model._rng("probe", number, "words")
                 text = " ".join(rng.choice(model.host.WORDS) for _ in range(min(int(asked.group(1)), 20000)))
+                finish = "stop"
             else:
-                text = "OK"
+                solved = self._solve_eval_prompt(messages, last_text, chance("eval_error"))
+                if solved is not None and chance("eval_trunc"):
+                    eval_trunc_hit = True
+                    text = ""
+                    finish = "length"
+                elif solved is not None:
+                    text = solved
+                    finish = "stop"
+                else:
+                    text = "OK"
+                    finish = "stop"
             message["content"] = text
-            finish = "stop"
-        tokens = max(1, math.ceil(model.tokenizer.count(text)))
-        if chance("runaway"):
+        tokens = max(1, math.ceil(model.tokenizer.count(text))) if text else 0
+        if eval_trunc_hit:
+            think = max(16, min(limit, 64))
+            message["reasoning_content"] = " ".join(["rechecking"] * think)
+            tokens = 0
+        elif chance("runaway"):
             words = text.split() or ["OK"]
             while model.tokenizer.count(text) < limit:
                 text += " " + " ".join(words)
@@ -621,16 +644,177 @@ class GenericModel:
             else:
                 message["tool_calls"][0]["function"]["arguments"] = text
             tokens, finish = limit, "length"
-        think = 0 if thinking_disabled(request) else max(0, int(model._draw("think", "probe", number, variables)))
+            think = 0 if thinking_disabled(request) else max(0, int(model._draw("think", "probe", number, variables)))
+        else:
+            think = 0 if thinking_disabled(request) else max(0, int(model._draw("think", "probe", number, variables)))
         usage = {"prompt_tokens": prompt, "completion_tokens": think + tokens,
                  "total_tokens": prompt + think + tokens, "prompt_tokens_details": {"cached_tokens": cached}}
-        if think:
+        if think and not message.get("reasoning_content"):
             message["reasoning_content"] = " ".join(["thinking"] * think)
+        if think:
             usage["completion_tokens_details"] = {"reasoning_tokens": think}
         variables["O"] = think + tokens
         return ({"id": call_id, "object": "chat.completion", "model": "virtual-model",
                  "choices": [{"index": 0, "finish_reason": finish, "message": message}], "usage": usage},
                 number, variables)
+
+    def _solve_agent_tools(self, tool_names, messages, force_wrong=False):
+        """Deterministic simulator solver for gr8-bench agent_tools FS tasks."""
+        if not {"list_dir", "read_file", "write_file", "finish"}.issubset(set(tool_names)):
+            return None
+        user_msg = next((str(m.get("content") or "") for m in messages if m.get("role") == "user"), "")
+        tool_msgs = [str(m.get("content") or "") for m in messages if m.get("role") == "tool"]
+        if force_wrong:
+            return ("finish", {"answer": "wrong-sim-answer"})
+        # 1. find-port
+        if "production config listen on" in user_msg or "/app/answer.txt" in user_msg:
+            if not tool_msgs:
+                return ("read_file", {"path": "/app/config/prod.yaml"})
+            if len(tool_msgs) == 1:
+                m = re.search(r"listen_port:\s*(\d+)", tool_msgs[0])
+                port = m.group(1) if m else "8443"
+                return ("write_file", {"path": "/app/answer.txt", "content": port})
+            return ("finish", {"answer": "done"})
+        # 2. fix-typo
+        if "databse_url" in user_msg:
+            if not tool_msgs:
+                return ("read_file", {"path": "/app/config/prod.yaml"})
+            if len(tool_msgs) == 1:
+                return ("write_file", {"path": "/app/config/prod.yaml", "content": tool_msgs[0].replace("databse_url", "database_url")})
+            if len(tool_msgs) == 2:
+                return ("read_file", {"path": "/app/config/dev.yaml"})
+            if len(tool_msgs) == 3:
+                return ("write_file", {"path": "/app/config/dev.yaml", "content": tool_msgs[2].replace("databse_url", "database_url")})
+            return ("finish", {"answer": "fixed"})
+        # 3. count-todos
+        if "TODO comments" in user_msg:
+            if not tool_msgs:
+                return ("search_files", {"pattern": "TODO", "path": "/app/src"})
+            cnt = len([ln for ln in tool_msgs[0].splitlines() if "TODO" in ln])
+            return ("finish", {"answer": str(cnt)})
+        # 4. new-file (staging.yaml)
+        if "staging.yaml" in user_msg:
+            if not tool_msgs:
+                return ("read_file", {"path": "/app/config/prod.yaml"})
+            if len(tool_msgs) == 1:
+                mp = re.search(r"listen_port\s+(\d+)", user_msg)
+                mr = re.search(r"and\s+(\d+)\s+replicas", user_msg)
+                sp = mp.group(1) if mp else "9090"
+                sr = mr.group(1) if mr else "2"
+                txt = re.sub(r"listen_port:\s*\d+", f"listen_port: {sp}", tool_msgs[0])
+                txt = re.sub(r"replicas:\s*\d+", f"replicas: {sr}", txt)
+                return ("write_file", {"path": "/app/config/staging.yaml", "content": txt})
+            return ("finish", {"answer": "created"})
+        # 5. read-then-answer (slug)
+        if "slug()" in user_msg:
+            if not tool_msgs:
+                return ("read_file", {"path": "/app/src/util.py"})
+            if "'_'" in tool_msgs[0] or '"_"' in tool_msgs[0]:
+                return ("finish", {"answer": "replaces spaces with underscores (_)"})
+            return ("finish", {"answer": "replaces spaces with hyphens (-)"})
+        return ("finish", {"answer": "OK"})
+
+    def _solve_hotkv(self, messages, last_text, force_wrong=False):
+        """Genuine parser for Hot-KV multi-hop memos spliced into conversation history."""
+        if "Archive memos" not in last_text or "ANSWER:" not in last_text:
+            return None
+        corpus = "\n".join(str(m.get("content") or "") for m in messages[:-1])
+        # 1. vt4hop: trace VAR x = VAR y -> VAR z = TOKEN
+        m_vt = re.search(r"final value of VAR\s+([a-z]+_\d+)\?", last_text)
+        if m_vt:
+            if force_wrong:
+                return "ANSWER: ZZ99999"
+            var = m_vt.group(1)
+            binds = {}
+            for lhs, rhs in re.findall(r"VAR\s+([a-z]+_\d+)\s*=\s*VAR\s+([a-z]+_\d+)", corpus):
+                binds[lhs] = rhs
+            inits = {}
+            for lhs, val in re.findall(r"Initialize symbolic pointer:\s*VAR\s+([a-z]+_\d+)\s*=\s*([A-Z]{2}\d{5})", corpus):
+                inits[lhs] = val
+            cur = var
+            for _ in range(10):
+                if cur in inits:
+                    return f"ANSWER: {inits[cur]}"
+                if cur in binds:
+                    cur = binds[cur]
+                else:
+                    break
+            return "ANSWER: UNKNOWN"
+        # 2. nolima3hop: researcher -> clue -> entity -> seal -> bay
+        m_nl = re.search(r"linked to ([^?]+?)'s sealed specimen archive\?", last_text)
+        if m_nl:
+            if force_wrong:
+                return "ANSWER: Z99"
+            researcher = m_nl.group(1).strip()
+            m_clue = re.search(re.escape(researcher) + r" maintains a sealed specimen archive associated with ([^.]+)\.", corpus)
+            if m_clue:
+                clue = m_clue.group(1).strip()
+                bridges = {
+                    "Antoni Gaudi": "Barcelona", "Buda and Pest": "Budapest", "1997 international": "Kyoto",
+                    "Urubamba Valley": "Machu Picchu", "Spain from Morocco": "Gibraltar", "atomic number 79": "gold",
+                    "Cassini Division": "Saturn", "Alexander the Great": "Alexandria", "Rialto Bridge": "Venice",
+                    "Jorn Utzon": "Sydney", "photoelectric effect": "Einstein", "Stratford-upon-Avon": "Shakespeare",
+                    "flowing through Cairo": "Nile", "Mount Aconcagua": "Andes", "Nobel Peace Prize": "Oslo",
+                    "northern Chile": "Atacama",
+                }
+                entity = next((ent for key, ent in bridges.items() if key in clue), None)
+                if entity:
+                    m_seal = re.search(r"curatorial office linked to " + re.escape(entity) + r" logged an outbound crate carrying seal code (DELTA-\d+)", corpus)
+                    if m_seal:
+                        seal = m_seal.group(1)
+                        m_bay = re.search(r"seal code " + re.escape(seal) + r" are automatically assigned to dispatch bay ([A-Z]\d{2})", corpus)
+                        if m_bay:
+                            return f"ANSWER: {m_bay.group(1)}"
+            return "ANSWER: A00"
+        # 3. ledger4hop: division -> codename -> sum approved entries (skip CANCELLED/VOIDED)
+        m_lg = re.search(r"net FY2025 reserve balance of ([^,]+), in credits", last_text)
+        if m_lg:
+            if force_wrong:
+                return "ANSWER: 0"
+            division = m_lg.group(1).strip()
+            m_code = re.search(re.escape(division) + r" operates exclusively under (Project [A-Za-z]+)", corpus)
+            if m_code:
+                code = m_code.group(1)
+                total = 0
+                for m_open in re.findall(re.escape(code) + r" opened FY2025 with an audited reserve balance of \+(\d+) credits", corpus):
+                    total += int(m_open)
+                for m_q1 in re.findall(re.escape(code) + r" received an approved Q1 transfer of \+(\d+) credits", corpus):
+                    total += int(m_q1)
+                for m_q2 in re.findall(re.escape(code) + r" disbursed an approved Q2 equipment charge of -(\d+) credits", corpus):
+                    total -= int(m_q2)
+                for m_q3 in re.findall(re.escape(code) + r" booked an approved Q3 rebate of \+(\d+) credits", corpus):
+                    total += int(m_q3)
+                return f"ANSWER: {total}"
+            return "ANSWER: 0"
+        return None
+
+    def _solve_eval_prompt(self, messages, last_text, force_wrong=False):
+        """Deterministic simulator solver for Hot-KV multi-hop and sample_canary_pack.jsonl prompts."""
+        hotkv = self._solve_hotkv(messages, last_text, force_wrong=force_wrong)
+        if hotkv is not None:
+            return hotkv
+        # Sample canary pack items
+        if "(3^4 - 1) / 5" in last_text:
+            return "\\boxed{15}" if force_wrong else "\\boxed{16}"
+        if "2x + 7 = 21" in last_text:
+            return "\\boxed{8}" if force_wrong else "\\boxed{7}"
+        if "sum of the first 10 positive integers" in last_text:
+            return "\\boxed{54}" if force_wrong else "\\boxed{55}"
+        if "12 requests per second for 15 seconds" in last_text:
+            return "#### 210" if force_wrong else "#### 220"
+        if "KV-cache prefix reuse" in last_text:
+            return "\\boxed{A}" if force_wrong else "\\boxed{B}"
+        if "paired binary outcomes" in last_text:
+            return "\\boxed{A}" if force_wrong else "\\boxed{C}"
+        if "def add_pairs(nums):" in last_text:
+            if force_wrong:
+                return "```python\ndef add_pairs(nums):\n    return []\n```"
+            return "```python\ndef add_pairs(nums):\n    return [nums[i] + nums[i+1] for i in range(len(nums)-1)]\n```"
+        if "def is_pal(s):" in last_text:
+            if force_wrong:
+                return "```python\ndef is_pal(s):\n    return False\n```"
+            return "```python\ndef is_pal(s):\n    t = ''.join(s.lower().split())\n    return t == t[::-1]\n```"
+        return None
 
     def _arguments(self, tool, messages, number):
         """Fills a tool's parameters. A record ID in the last user message picks that record's fields from JSON lines
