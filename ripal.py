@@ -903,11 +903,12 @@ def difference_lines(expected, received, color=False, width=110, prefix=""):
 
 
 class TerminalUI:
-    def __init__(self, model, endpoint, mode="auto", color="auto", stream=None):
+    def __init__(self, model, endpoint, mode="auto", color="auto", stream=None, quiet=False):
         self.stream = stream if stream is not None else sys.stdout
+        self.quiet = bool(quiet)
         tty = self.stream.isatty()
-        self.live = mode == "live" or (mode == "auto" and tty and os.environ.get("TERM") != "dumb")
-        self.color = color == "always" or (color == "auto" and tty and "NO_COLOR" not in os.environ)
+        self.live = False if self.quiet else (mode == "live" or (mode == "auto" and tty and os.environ.get("TERM") != "dumb"))
+        self.color = False if self.quiet else (color == "always" or (color == "auto" and tty and "NO_COLOR" not in os.environ))
         self.model, self.endpoint = safe_text(model), safe_text(endpoint)
         self.lock = threading.Lock()
         self.stop = threading.Event()
@@ -928,7 +929,7 @@ class TerminalUI:
             self.stream.flush()
             self.thread = threading.Thread(target=self._refresh, daemon=True)
             self.thread.start()
-        else:
+        elif not self.quiet:
             self.log(f"RIPAL | {self.model} | {self.endpoint}")
         return self
 
@@ -967,7 +968,7 @@ class TerminalUI:
             state.update(changes)
             if "status" in changes:
                 state["since"] = time.perf_counter()
-            if not self.live and changes.get("status") == "waiting":
+            if not self.live and not self.quiet and changes.get("status") == "waiting":
                 self.stream.write(f"  lane {index + 1} task {state['task']}/{self.tasks} "
                                   f"{state['stage']} attempt {state['attempt']} — awaiting response\n")
                 self.stream.flush()
@@ -987,7 +988,7 @@ class TerminalUI:
                 counts = "token accounting unavailable"
             message = f"lane {index + 1} {state['stage']} returned in {format_duration(seconds)} | {counts}"
             self.events.append(message)
-            if not self.live:
+            if not self.live and not self.quiet:
                 self.stream.write("  " + message + "\n")
                 self.stream.flush()
 
@@ -997,7 +998,7 @@ class TerminalUI:
             self.events.append(message)
             if final:
                 self.finals.append(message)
-            if not self.live:
+            if not self.live and not self.quiet:
                 self.stream.write(message + "\n")
                 self.stream.flush()
 
@@ -1006,7 +1007,7 @@ class TerminalUI:
                  "received": str(received), "prefix": safe_text(prefix)}
         with self.lock:
             self.events.append(event)
-            if not self.live:
+            if not self.live and not self.quiet:
                 width = shutil.get_terminal_size((110, 32)).columns
                 self.stream.write("\n".join(difference_lines(expected, received, self.color, width, prefix)) + "\n")
                 self.stream.flush()
@@ -1120,7 +1121,7 @@ class TerminalUI:
         with self.lock:
             self.finals.extend(lines)
             self.events.append("Result card saved; restoring terminal.")
-            if not self.live:
+            if not self.live and not self.quiet:
                 self.stream.write("\n".join(lines) + "\n")
                 self.stream.flush()
 
@@ -2669,8 +2670,9 @@ def emit(client, message, final=False):
     ui = getattr(client, "progress", None)
     if ui:
         ui.log(message, final=final)
-    else:
-        print(message, flush=True)
+    elif not getattr(client, "quiet", False):
+        stream = getattr(client, "output_stream", sys.stdout)
+        print(message, file=stream, flush=True)
 
 
 def stop_requested(client):
@@ -3799,14 +3801,17 @@ def probe_card(state, width=98, color=False):
 
 class ProbeView:
     """Shows the probe live in a terminal, redrawing the card as checks finish, or as one line a check otherwise."""
-    def __init__(self, state, mode="auto", color="auto", stream=None):
+    def __init__(self, state, mode="auto", color="auto", stream=None, quiet=False):
         self.state, self.stream = state, stream if stream is not None else sys.stdout
+        self.quiet = bool(quiet)
         tty = self.stream.isatty()
-        self.live = mode == "live" or (mode == "auto" and tty and os.environ.get("TERM") != "dumb")
-        self.color = color == "always" or (color == "auto" and tty and "NO_COLOR" not in os.environ)
+        self.live = False if self.quiet else (mode == "live" or (mode == "auto" and tty and os.environ.get("TERM") != "dumb"))
+        self.color = False if self.quiet else (color == "always" or (color == "auto" and tty and "NO_COLOR" not in os.environ))
         self.lock = threading.Lock()
 
     def update(self, check=None):
+        if self.quiet:
+            return
         with self.lock:
             if self.live:
                 self.stream.write("\x1b[H\x1b[J" + probe_card(self.state, color=self.color) + "\n")
@@ -3817,12 +3822,14 @@ class ProbeView:
 
     def line(self, text):
         """A line of plain output, for a finished test or stage. The live view shows it in the card."""
-        if text and not self.live:
+        if text and not self.live and not self.quiet:
             with self.lock:
                 self.stream.write(text + "\n")
                 self.stream.flush()
 
     def finish(self):
+        if self.quiet:
+            return
         with self.lock:
             if self.live:
                 self.stream.write("\x1b[H\x1b[J")
@@ -4610,7 +4617,9 @@ def run_probe(args, client, config, output=None):
     state.levels = list(args.lanes)
     for key, tests in probe_plan(benchmark).items():
         state.stages[key]["planned"] = tests
-    view = ProbeView(state, args.ui, args.color)
+    stream = sys.stderr if (getattr(args, "summary_json", False) or getattr(args, "quiet", False)) else sys.stdout
+    quiet = getattr(args, "quiet", False)
+    view = ProbeView(state, args.ui, args.color, stream=stream, quiet=quiet)
     probe = ProbeClient(client)
     sim = clock.simulated
     view.update()
@@ -4662,8 +4671,10 @@ def run_probe(args, client, config, output=None):
              "base_url": args.base_url, "simulator": args.simulator, "extra_body": args.extra_body,
              "stages": {key: state.stages[key] for key, _ in PROBE_STAGES}, "facts": state.facts}
     if output:
+        output.parent.mkdir(parents=True, exist_ok=True)
         output.write_text(json.dumps(saved, indent=2, default=str) + "\n")
-        print(f"Probe results: {output}")
+        if not quiet:
+            print(f"Probe results: {output}", file=stream, flush=True)
     failed = any(c["name"] == "Chat" and c["status"] == "fail" for c in state.stages["api"]["checks"])
     return (1 if failed else 0), saved
 
@@ -4806,6 +4817,12 @@ def main():
                         help="Use non-streaming responses; separate prefill/decode estimates will be unavailable")
     parser.add_argument("--output", type=Path,
                         help="Results filename (default realmark-MODEL.json)")
+    parser.add_argument("--summary-output", type=Path,
+                        help="Write a compact machine-readable summary JSON file (ripal-summary-v1)")
+    parser.add_argument("--summary-json", action="store_true",
+                        help="Print the compact summary JSON (ripal-summary-v1) to stdout and route progress/cards to stderr")
+    parser.add_argument("--quiet", action="store_true",
+                        help="Suppress terminal cards and progress output on stdout")
     parser.add_argument("--max-server-context", type=positive,
                         help="Total context the server can hold across lanes: each lane stops starting tasks at this "
                              "divided by C, so high concurrency runs a partial batch instead of overwhelming the server")
@@ -4892,18 +4909,31 @@ def main():
         client.timeout, client.ratio_tolerance = args.timeout, args.ratio_tolerance
         client.forced_tool_choice = args.forced_tool_choice
         client.streaming = args.streaming
+        client.quiet = args.quiet
+        client.output_stream = sys.stderr if (args.summary_json or args.quiet) else sys.stdout
         if probing:
             output = args.output.with_name(args.output.stem + ".probe.json") if args.probe_only else None
             code, client.probe = run_probe(args, client, config, output)
             if args.probe_only or code:
+                mode = "probe_only" if args.probe_only else "benchmark"
+                summary = summary_from_probe(args, client.probe, mode=mode, exit_code=code, probe_path=output)
+                write_summary_file(args, summary)
+                if args.quiet and code and summary.get("termination_reason"):
+                    sys.stderr.write(f"Error: {summary['termination_reason']}\n")
+                    sys.stderr.flush()
+                print_summary_json(args, summary)
                 return code
         args.ui = benchmark_ui
         control = RunControl()
         client.control = control
+        ui_stream = sys.stderr if (args.summary_json or args.quiet) else sys.stdout
         with control.signals():
-            with TerminalUI(args.model, args.base_url, args.ui, args.color) as ui:
+            with TerminalUI(args.model, args.base_url, args.ui, args.color, stream=ui_stream, quiet=args.quiet) as ui:
                 client.progress = ui
-                return run_benchmark(args, client, config)
+                exit_code = run_benchmark(args, client, config)
+        if getattr(client, "last_summary", None) is not None:
+            print_summary_json(args, client.last_summary)
+        return exit_code
 
 
 def resume_hint(report, output):
@@ -4983,7 +5013,8 @@ def resume_args(parser, args):
         raise ValueError(f"saved under {saved}; this script runs {VERSION} and resumes only {VERSION} runs")
     prior = report_from_telemetry(raw)
     for key, value in raw["config"]["parameters"].items():
-        if key in ("resume", "render", "card_output", "output", "probe", "probe_only") or not hasattr(args, key):
+        if key in ("resume", "render", "card_output", "output", "probe", "probe_only",
+                   "summary_output", "summary_json", "quiet") or not hasattr(args, key):
             continue
         if key in RESUME_OVERRIDES and getattr(args, key) != parser.get_default(key):
             continue
@@ -5117,8 +5148,20 @@ def run_benchmark(args, client, config):
         report = {"version": VERSION, "model": args.model, "base_url": args.base_url,
                   **termination_state(client), "config": asdict(config), "context_error": str(exc),
                   "scores": {}, "summaries": {}, "runs": [], "warmup_runs": []}
-        write_results(args, client, report)
-        return client.control.exit_code if stop_requested(client) else 2
+        if getattr(client, "probe", None):
+            report["probe"] = client.probe
+        rebuilt = write_results(args, client, report)
+        exit_code = client.control.exit_code if stop_requested(client) else 2
+        summary = summary_from_report(rebuilt, mode="benchmark", exit_code=exit_code,
+                                      artifacts={"telemetry_path": report.get("results_path"),
+                                                 "card_path": report.get("card_path"),
+                                                 "probe_path": None})
+        write_summary_file(args, summary)
+        client.last_summary = summary
+        if getattr(args, "quiet", False):
+            sys.stderr.write(f"Error: {exc}\n")
+            sys.stderr.flush()
+        return exit_code
     calibration = {"source": "deterministic_word_plan", "skipped": args.warmup_tasks == 0, "valid": False, "rounds": [], "warmup_profiles": []}
     runs = []
     warmups = []
@@ -5260,12 +5303,23 @@ def run_benchmark(args, client, config):
         if not stop_requested(client):
             probe_drift(client, client.probe)
         report["probe"] = client.probe
-    write_results(args, client, report)
+    rebuilt = write_results(args, client, report)
     if stop_requested(client):
-        return client.control.exit_code
-    if args.strict:
-        return 0 if aggregate is not None else 1
-    return 0 if any(summary["load_completed_tasks"] > 0 for summary in summaries.values()) else 1
+        exit_code = client.control.exit_code
+    elif args.strict:
+        exit_code = 0 if rebuilt.get("geometric_mean_score") is not None else 1
+    else:
+        exit_code = 0 if any(s.get("load_completed_tasks", 0) > 0 for s in rebuilt.get("summaries", {}).values()) else 1
+    summary = summary_from_report(rebuilt, mode="benchmark", exit_code=exit_code,
+                                  artifacts={"telemetry_path": report.get("results_path"),
+                                             "card_path": report.get("card_path"),
+                                             "probe_path": None})
+    write_summary_file(args, summary)
+    client.last_summary = summary
+    if getattr(args, "quiet", False) and stop_requested(client) and client.control.reason:
+        sys.stderr.write(f"Stopped: {client.control.reason}\n")
+        sys.stderr.flush()
+    return exit_code
 
 
 def refresh_report_charts(report):
@@ -5603,9 +5657,342 @@ def report_from_telemetry(raw):
     return report
 
 
+SUMMARY_SCHEMA = "ripal-summary-v1"
+
+SUMMARY_PHASE_KEYS = (
+    "prefill_tokens_per_second",
+    "decode_tokens_per_second",
+    "aggregate_prefill_tokens_per_second",
+    "aggregate_decode_tokens_per_second",
+    "prefill_stdev",
+    "decode_stdev",
+    "aggregate_prefill_stdev",
+    "aggregate_decode_stdev",
+    "prefill_samples",
+    "decode_samples",
+    "prefill_stdev_samples",
+    "decode_stdev_samples",
+    "server_timing_samples",
+    "average_tool_seconds",
+    "average_completion_seconds",
+)
+
+SUMMARY_LANE_KEYS = (
+    "profile",
+    "valid",
+    "score_status",
+    "measured_runs",
+    "complete_batches",
+    "failed_runs",
+    "interrupted",
+    "time_limited",
+    "correct",
+    "warmup_valid",
+    "mix_valid",
+    "score",
+    "score_stdev",
+    "score_ci95",
+    "accuracy_adjusted_score",
+    "edit_adjusted_score",
+    "sessions_per_minute",
+    "edit_quality",
+    "task_accuracy",
+    "planned_tasks",
+    "passed_tasks",
+    "failed_tasks",
+    "unfinished_tasks",
+    "load_completed_tasks",
+    "load_completed_words",
+    "mean_effective_sessions",
+    "context_skipped_tasks",
+    "context_limited_sessions",
+    "peak_context_tokens",
+    "peak_context_tokens_per_lane",
+    "mean_seconds",
+    "stdev_seconds",
+    "timing_cv",
+    "min_seconds",
+    "max_seconds",
+    "estimated_full_seconds",
+    "average_estimated_completion_seconds",
+    "think_seconds",
+    "think_share",
+    "scored_seconds",
+    "session_latency_seconds",
+    "token_mix",
+    "word_mix",
+    "api_errors",
+    "response_failures",
+    "cancelled_requests",
+    "retries",
+    "text_edit_distance",
+    "filler_completed_tasks",
+    "filler_cancelled_requests",
+    "filler_response_failures",
+    "history_compactions",
+    "padding_adjustments",
+)
+
+
+def _sanitize_json(value):
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, dict):
+        return {str(k): _sanitize_json(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_sanitize_json(v) for v in value]
+    return value
+
+
+def compact_lane_summary(summary):
+    if not isinstance(summary, dict):
+        return {}
+    out = {key: summary.get(key) for key in SUMMARY_LANE_KEYS if key in summary}
+    phase = summary.get("phase_averages")
+    if isinstance(phase, dict):
+        out["phase_averages"] = {key: phase.get(key) for key in SUMMARY_PHASE_KEYS if key in phase}
+    else:
+        out["phase_averages"] = None
+    return out
+
+
+def compact_probe(probe):
+    if not isinstance(probe, dict):
+        return None
+    stages = probe.get("stages") or {}
+    facts = probe.get("facts") or {}
+    api_checks = [
+        {"name": c.get("name"), "status": c.get("status"), "result": c.get("result"), "detail": c.get("detail")}
+        for c in (stages.get("api") or {}).get("checks") or []
+        if isinstance(c, dict)
+    ]
+    stage_summary = {}
+    for key, _ in PROBE_STAGES:
+        st = stages.get(key)
+        if not isinstance(st, dict):
+            continue
+        entry = {"status": st.get("status"), "result": st.get("result")}
+        if key == "api":
+            entry["checks"] = api_checks
+        elif st.get("tests"):
+            entry["tests"] = [
+                {"name": t.get("name"), "status": t.get("status"), "done": t.get("done"),
+                 "total": t.get("total"), "result": t.get("result")}
+                for t in st.get("tests") or []
+                if isinstance(t, dict)
+            ]
+        if key == "concurrency" and st.get("table"):
+            entry["table"] = [
+                {"lanes": r.get("lanes"), "done": r.get("done"), "total": r.get("total"),
+                 "decode": r.get("decode"), "prefill": r.get("prefill"),
+                 "first_output": r.get("first_output"), "errors": r.get("errors")}
+                for r in st.get("table") or []
+                if isinstance(r, dict)
+            ]
+        stage_summary[key] = entry
+
+    def idle_stats(values):
+        nums = [x for x in (values or []) if isinstance(x, (int, float)) and math.isfinite(x)]
+        if not nums:
+            return None
+        return {
+            "samples": len(nums),
+            "min_seconds": min(nums),
+            "median_seconds": median(nums),
+            "p90_seconds": quantile(nums, 0.9),
+            "max_seconds": max(nums),
+        }
+
+    decode_summary = {}
+    for name, rows in (facts.get("decode") or {}).items():
+        if not isinstance(rows, list):
+            continue
+        rates = [
+            r["decode_tokens"] / r["decode_seconds"]
+            for r in rows
+            if isinstance(r, dict) and r.get("decode_tokens") and r.get("decode_seconds")
+        ]
+        decode_summary[name] = {
+            "samples": len(rows),
+            "median_tokens_per_second": median(rates),
+            "buffered_samples": sum(1 for r in rows if isinstance(r, dict) and r.get("buffered")),
+        }
+
+    errors = [
+        {"name": c["name"], "status": c["status"], "result": c["result"], "detail": c["detail"]}
+        for c in api_checks
+        if c.get("status") == "fail"
+    ]
+    model_fit = facts.get("model") if isinstance(facts.get("model"), dict) else None
+    return {
+        "schema": probe.get("schema", PROBE_SCHEMA),
+        "version": probe.get("version", VERSION),
+        "time": probe.get("time"),
+        "stages": stage_summary,
+        "api_checks": api_checks,
+        "idle": {
+            "before": idle_stats(facts.get("idle_first_output")),
+            "after": idle_stats(facts.get("idle_after")),
+        },
+        "model_fit": model_fit,
+        "model_fit_label": model_label(model_fit, facts.get("task_depth")) if model_fit else None,
+        "facts": {
+            "context_limit": facts.get("context_limit"),
+            "tokenize": facts.get("tokenize"),
+            "cached_tokens_reported": facts.get("cached_tokens_reported"),
+            "thinks_by_default": facts.get("thinks_by_default"),
+            "reasoning_field": facts.get("reasoning_field"),
+            "stream_usage": facts.get("stream_usage"),
+            "server_fields": facts.get("server_fields"),
+            "forced_tool_choice": facts.get("forced_tool_choice"),
+            "parallel_tool_calls": facts.get("parallel_tool_calls"),
+            "tokens_per_word": facts.get("tokens_per_word"),
+            "task_depth": facts.get("task_depth"),
+            "cache_hit": facts.get("cache_hit"),
+            "cache_block": facts.get("cache_block"),
+        },
+        "decode": decode_summary or None,
+        "concurrency": facts.get("concurrency"),
+        "errors": errors,
+        "transient_errors": facts.get("transient_errors") or {},
+    }
+
+
+def summary_from_report(report, mode="benchmark", exit_code=None, artifacts=None):
+    summaries = {str(k): compact_lane_summary(v) for k, v in (report.get("summaries") or {}).items()}
+    scores = {str(k): v for k, v in (report.get("scores") or {}).items()}
+    context_error = report.get("context_error")
+    terminated = bool(report.get("terminated"))
+    interrupted = bool(report.get("interrupted"))
+    unmeasured = list(report.get("unmeasured_lanes") or [])
+    suite_complete = bool(report.get("suite_complete")) and not context_error
+    has_measured = any((s.get("load_completed_tasks") or 0) > 0 for s in summaries.values())
+    if context_error:
+        status = "failed"
+    elif exit_code is not None:
+        if exit_code == 0 and suite_complete and not terminated:
+            status = "ok" if not unmeasured else "partial"
+        elif has_measured:
+            status = "partial"
+        else:
+            status = "failed"
+    else:
+        if suite_complete and not terminated and not unmeasured and has_measured:
+            status = "ok"
+        elif has_measured:
+            status = "partial"
+        else:
+            status = "failed"
+    art = artifacts or {}
+    return _sanitize_json({
+        "schema": SUMMARY_SCHEMA,
+        "benchmark_version": report.get("version", VERSION),
+        "mode": mode,
+        "status": status,
+        "model": report.get("model"),
+        "base_url": report.get("base_url"),
+        "model_context": report.get("model_context"),
+        "sampling": report.get("sampling"),
+        "requested_lanes": list(report.get("requested_lanes") or []),
+        "suite_complete": suite_complete,
+        "terminated": terminated,
+        "interrupted": interrupted,
+        "termination_kind": report.get("termination_kind"),
+        "termination_reason": report.get("termination_reason"),
+        "context_error": context_error,
+        "geometric_mean_score": report.get("geometric_mean_score"),
+        "scores": scores,
+        "unmeasured_lanes": unmeasured,
+        "skipped_levels": {str(k): v for k, v in (report.get("skipped_levels") or {}).items()},
+        "stopped_profiles": {str(k): v for k, v in (report.get("stopped_profiles") or {}).items()},
+        "summaries": summaries,
+        "probe": compact_probe(report.get("probe")),
+        "artifacts": {
+            "telemetry_path": art.get("telemetry_path"),
+            "card_path": art.get("card_path"),
+            "probe_path": art.get("probe_path"),
+        },
+    })
+
+
+def summary_from_probe(args, probe, mode="probe_only", exit_code=0, probe_path=None):
+    compact = compact_probe(probe)
+    facts = (probe.get("facts") or {}) if isinstance(probe, dict) else {}
+    ctx_limit = facts.get("context_limit")
+    if isinstance(ctx_limit, int):
+        model_context = {"limit": ctx_limit, "source": "probe"}
+    elif getattr(args, "context_window", None) is not None:
+        model_context = {"limit": args.context_window, "source": "--context-window override"}
+    else:
+        model_context = None
+    failed = exit_code != 0
+    chat_fail = next((e for e in (compact.get("errors") if compact else []) if e.get("name") == "Chat"), None)
+    reason = None
+    if failed:
+        if chat_fail:
+            reason = f"Probe chat check failed: {chat_fail.get('detail') or chat_fail.get('result')}"
+        else:
+            reason = "Probe failed"
+    return _sanitize_json({
+        "schema": SUMMARY_SCHEMA,
+        "benchmark_version": probe.get("version", VERSION) if isinstance(probe, dict) else VERSION,
+        "mode": mode,
+        "status": "failed" if failed else "ok",
+        "model": args.model,
+        "base_url": args.base_url,
+        "model_context": model_context,
+        "sampling": {
+            "temperature": (args.extra_body or {}).get("temperature"),
+            "forced_tool_choice": bool(getattr(args, "forced_tool_choice", False)),
+        },
+        "requested_lanes": list(args.lanes),
+        "suite_complete": not failed,
+        "terminated": failed,
+        "interrupted": False,
+        "termination_kind": "probe_failed" if failed else None,
+        "termination_reason": reason,
+        "context_error": None,
+        "geometric_mean_score": None,
+        "scores": {},
+        "unmeasured_lanes": list(args.lanes) if mode == "benchmark" else [],
+        "skipped_levels": {},
+        "stopped_profiles": {},
+        "summaries": {},
+        "probe": compact,
+        "artifacts": {
+            "telemetry_path": None,
+            "card_path": None,
+            "probe_path": str(Path(probe_path).resolve()) if probe_path else None,
+        },
+    })
+
+
+def format_summary_json(summary):
+    return json.dumps(_sanitize_json(summary), indent=2, allow_nan=False) + "\n"
+
+
+def write_summary_file(args, summary):
+    path = getattr(args, "summary_output", None)
+    if not path:
+        return
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_name(f".{target.name}.{os.getpid()}.tmp")
+    tmp.write_text(format_summary_json(summary), encoding="utf-8")
+    os.replace(tmp, target)
+
+
+def print_summary_json(args, summary):
+    if getattr(args, "summary_json", False):
+        sys.stdout.write(format_summary_json(summary))
+        sys.stdout.flush()
+
+
 def render_saved_report(args):
     if args.card_output and args.card_output.resolve() == args.render.resolve():
         raise ValueError("Card output must differ from the input JSON datafile")
+    if getattr(args, "summary_output", None) and args.summary_output.resolve() == args.render.resolve():
+        raise ValueError("Summary output must differ from the input JSON datafile")
     report = report_from_telemetry(json.loads(args.render.read_text()))
     if not isinstance(report, dict):
         raise ValueError("Expected a benchmark report object")
@@ -5617,15 +6004,26 @@ def render_saved_report(args):
     refresh_report_charts(report)
     card = result_card(report, width=min(98, shutil.get_terminal_size((100, 32)).columns - 1))
     if args.card_output:
+        args.card_output.parent.mkdir(parents=True, exist_ok=True)
         args.card_output.write_text(card + "\n")
-    ui = TerminalUI(report.get("model", "saved run"), report.get("base_url", ""), mode="plain", color=args.color)
+    stream = sys.stderr if (getattr(args, "summary_json", False) or getattr(args, "quiet", False)) else sys.stdout
+    ui = TerminalUI(report.get("model", "saved run"), report.get("base_url", ""), mode="plain", color=args.color,
+                    stream=stream, quiet=getattr(args, "quiet", False))
     ui.card(card)
+    if getattr(args, "summary_output", None) or getattr(args, "summary_json", False):
+        summary = summary_from_report(report, mode="benchmark",
+                                      artifacts={"telemetry_path": str(args.render.resolve()),
+                                                 "card_path": str(args.card_output.resolve()) if args.card_output else None,
+                                                 "probe_path": None})
+        write_summary_file(args, summary)
+        print_summary_json(args, summary)
     return 0
 
 
 def write_results(args, client, report):
     if stop_requested(client):
         report.update(termination_state(client))
+    args.output.parent.mkdir(parents=True, exist_ok=True)
     report["results_path"] = str(args.output.resolve())
     card_path = args.output.with_suffix(".card.txt")
     refresh_report_charts(report)
@@ -5647,12 +6045,14 @@ def write_results(args, client, report):
     ui = getattr(client, "progress", None)
     if ui:
         ui.card(report["final_card"])
-    else:
-        print(report["final_card"])
+    elif not getattr(args, "quiet", False):
+        stream = sys.stderr if getattr(args, "summary_json", False) else sys.stdout
+        print(report["final_card"], file=stream, flush=True)
     emit(client, f"Results: {args.output.resolve()}", final=True)
     emit(client, f"Card: {card_path.resolve()}", final=True)
     for line in resume_hint(rebuilt, args.output):
         emit(client, line, final=True)
+    return rebuilt
 
 
 if __name__ == "__main__":
