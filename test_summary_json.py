@@ -2,13 +2,15 @@
 """Tests for RealMark compact machine-readable summary JSON output."""
 
 import json
+import os
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
 
-REALMARK_DIR = Path(__file__).resolve().parent
+# REALMARK_PACKAGE_DIR points the tests at an unpacked release archive instead of the source tree.
+REALMARK_DIR = Path(os.environ.get("REALMARK_PACKAGE_DIR") or Path(__file__).resolve().parent)
 RIPAL = REALMARK_DIR / "ripal.py"
 MAX_SUMMARY_BYTES = 100 * 1024
 

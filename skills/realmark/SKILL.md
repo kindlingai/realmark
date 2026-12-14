@@ -70,7 +70,7 @@ Always inspect the raw `.json`, `.probe.json`, and `.card.txt` outputs before re
 
 ## 5. Rendering Clean PNG & PDF Cards
 
-To share verbatim RealMark cards with intact box borders, Braille plots, and RealMark's official warm-dark ANSI color palette (`--color always`), use the bundled script (`playwright` optional dependency):
+To share verbatim RealMark cards with intact box borders, Braille plots, and RealMark's official warm-dark ANSI color palette (`--color always`), use the bundled script (`playwright` optional dependency, pinned in `skills/realmark/scripts/requirements.txt`; install with `pip install --require-hashes -r skills/realmark/scripts/requirements.txt && playwright install chromium`):
 
 ```bash
 python3 skills/realmark/scripts/render_cards.py \

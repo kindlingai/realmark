@@ -6,7 +6,8 @@ Preserves RealMark's built-in true-color ANSI theme (`ripal.py --render --color 
 and enforces exact 1ch cell widths on Braille plot characters so box borders stay
 pixel-aligned across fonts.
 
-Requires: playwright (`pip install playwright && playwright install chromium`)
+Requires: playwright, pinned beside this script
+(`pip install --require-hashes -r skills/realmark/scripts/requirements.txt && playwright install chromium`)
 """
 
 import argparse
@@ -21,7 +22,8 @@ try:
 except ImportError as exc:
     raise SystemExit(
         "playwright is required to render PNG/PDF cards: "
-        "pip install playwright && playwright install chromium"
+        "pip install --require-hashes -r skills/realmark/scripts/requirements.txt "
+        "&& playwright install chromium"
     ) from exc
 
 ANSI_RE = re.compile(r"\x1b\[([0-9;]*)m")

@@ -1,0 +1,69 @@
+# Makes a canary-verified RealMark release the stable one. Owner-only, from main, one at a time with delivery.
+# The shared component action checks, on the private side, that the candidate is ready and verified, that the
+# stable pointer is the one expected, and that nothing is withdrawn. `prepare` stages and shows the diff; `stable`
+# moves the pointer and marks the GitHub release latest, then reads both back.
+name: promote
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to make stable, such as 0.1.0 (the release is v0.1.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  promote:
+    name: Promote v${{ inputs.version }}
+    if: >-
+      github.ref == 'refs/heads/main'
+      && (github.actor_id == '137969418' || github.actor_id == '512240')
+      && github.triggering_actor == github.actor
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    timeout-minutes: 60
+    permissions:
+      contents: write
+      packages: write
+    concurrency:
+      group: component-delivery
+      cancel-in-progress: false
+    env:
+      TAG: v${{ inputs.version }}
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: The version is a release version
+        env:
+          VERSION: ${{ inputs.version }}
+        run: '[[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "not X.Y.Z: $VERSION" >&2; exit 1; }'
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: The tag is on main
+        run: git merge-base --is-ancestor "refs/tags/$TAG^{commit}" origin/main
+      - uses: kindlingai/model-loader/.github/actions/component@486c68a05fb86aea89f58615f30ec5b2c273b147
+        with:
+          phase: prepare
+          tag: ${{ env.TAG }}
+          app-id: ${{ secrets.RELEASE_PLEASE_APP_ID }}
+          app-key: ${{ secrets.RELEASE_PLEASE_APP_PRIVATE_KEY }}
+          publisher: ${{ secrets.COMPONENT_PUBLISHER }}
+      # RealMark has no registry of its own: the package on the release is what stable serves, so check that
+      # the release still holds a well-formed archive with matching sums before the pointer moves.
+      - name: The release assets are the package layout the CLI installs
+        run: |
+          mkdir release
+          gh release download "$TAG" --dir release --pattern SHA256SUMS --pattern "realmark_${TAG#v}_any.tar.gz"
+          python3 scripts/package.py verify release
+          python3 scripts/package.py check "release/realmark_${TAG#v}_any.tar.gz"
+      - uses: kindlingai/model-loader/.github/actions/component@486c68a05fb86aea89f58615f30ec5b2c273b147
+        with:
+          phase: stable
+          tag: ${{ env.TAG }}
+          app-id: ${{ secrets.RELEASE_PLEASE_APP_ID }}
+          app-key: ${{ secrets.RELEASE_PLEASE_APP_PRIVATE_KEY }}
+          publisher: ${{ secrets.COMPONENT_PUBLISHER }}

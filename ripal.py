@@ -1,6 +1,12 @@
 #!/usr/bin/env python3
 """RIPAL Mark: local prefill/decode load benchmark. Python standard library only."""
 
+import sys
+
+if sys.version_info < (3, 10):
+    raise SystemExit(f"RealMark needs Python 3.10 or newer; this is {sys.version.split()[0]} ({sys.executable}). "
+                     "Pass a newer interpreter, e.g. `kindling bench --python python3.12`.")
+
 from collections import Counter
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
@@ -4672,7 +4678,7 @@ def run_probe(args, client, config, output=None):
              "stages": {key: state.stages[key] for key, _ in PROBE_STAGES}, "facts": state.facts}
     if output:
         output.parent.mkdir(parents=True, exist_ok=True)
-        output.write_text(json.dumps(saved, indent=2, default=str) + "\n")
+        output.write_text(json.dumps(saved, indent=2, default=str) + "\n", encoding="utf-8")
         if not quiet:
             print(f"Probe results: {output}", file=stream, flush=True)
     failed = any(c["name"] == "Chat" and c["status"] == "fail" for c in state.stages["api"]["checks"])
@@ -4725,7 +4731,7 @@ def start_simulator(arguments):
     if not script.exists():
         raise ValueError(f"--simulator needs {script.name} next to {Path(__file__).name}")
     process = subprocess.Popen([sys.executable, str(script), "--port", "0", *shlex.split(arguments)],
-                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8")
     banner = process.stdout.readline()
     match = re.search(r"(http://\S+/v1)", banner)
     if not match:
@@ -4735,6 +4741,9 @@ def start_simulator(arguments):
 
 
 def main():
+    # Cards and logs hold box and braille characters, which a pipe or file on a legacy locale (Windows' cp1252) cannot encode.
+    for stream in (sys.stdout, sys.stderr):
+        stream.reconfigure(encoding="utf-8", errors="replace")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--base-url", default="http://localhost:8000/v1")
     source = parser.add_mutually_exclusive_group(required=True)
@@ -5007,7 +5016,7 @@ RESUME_OVERRIDES = {"output", "ui", "color", "api_key_env", "timeout", "max_serv
 
 def resume_args(parser, args):
     """Load a stopped run's settings into args, keeping only the levels it did not finish."""
-    raw = json.loads(args.resume.read_text())
+    raw = json.loads(args.resume.read_text(encoding="utf-8"))
     saved = raw["config"]["benchmark_version"]
     if saved != VERSION:
         raise ValueError(f"saved under {saved}; this script runs {VERSION} and resumes only {VERSION} runs")
@@ -5050,7 +5059,7 @@ def resume_args(parser, args):
         backup = args.resume.with_name(args.resume.stem + ".before-resume.json")
         # The first backup holds the original stop. A later resume must not replace it.
         if not backup.exists():
-            backup.write_text(args.resume.read_text())
+            backup.write_text(args.resume.read_text(encoding="utf-8"), encoding="utf-8")
 
 
 def max_completed_response_seconds(run):
@@ -5993,7 +6002,7 @@ def render_saved_report(args):
         raise ValueError("Card output must differ from the input JSON datafile")
     if getattr(args, "summary_output", None) and args.summary_output.resolve() == args.render.resolve():
         raise ValueError("Summary output must differ from the input JSON datafile")
-    report = report_from_telemetry(json.loads(args.render.read_text()))
+    report = report_from_telemetry(json.loads(args.render.read_text(encoding="utf-8")))
     if not isinstance(report, dict):
         raise ValueError("Expected a benchmark report object")
     report["results_path"] = str(args.render.resolve())
@@ -6005,7 +6014,7 @@ def render_saved_report(args):
     card = result_card(report, width=min(98, shutil.get_terminal_size((100, 32)).columns - 1))
     if args.card_output:
         args.card_output.parent.mkdir(parents=True, exist_ok=True)
-        args.card_output.write_text(card + "\n")
+        args.card_output.write_text(card + "\n", encoding="utf-8")
     stream = sys.stderr if (getattr(args, "summary_json", False) or getattr(args, "quiet", False)) else sys.stdout
     ui = TerminalUI(report.get("model", "saved run"), report.get("base_url", ""), mode="plain", color=args.color,
                     stream=stream, quiet=getattr(args, "quiet", False))
@@ -6037,11 +6046,11 @@ def write_results(args, client, report):
         raw["events"] = prior["events"] + raw["events"]
         raw["config"]["parameters"]["lanes"] = args._full_lanes
         raw["config"]["resumed_from"] = str(args.resume.resolve())
-    args.output.write_text(json.dumps(raw, indent=2) + "\n")
+    args.output.write_text(json.dumps(raw, indent=2) + "\n", encoding="utf-8")
     rebuilt = report_from_telemetry(raw)
     report["final_card"] = result_card(rebuilt, width=width)
     report["card_path"] = str(card_path.resolve())
-    card_path.write_text(report["final_card"] + "\n")
+    card_path.write_text(report["final_card"] + "\n", encoding="utf-8")
     ui = getattr(client, "progress", None)
     if ui:
         ui.card(report["final_card"])

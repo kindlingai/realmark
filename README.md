@@ -15,6 +15,19 @@ To render it again in a terminal:
 python3 ripal.py --render examples/realmark-glm-5.3-flash.json
 ```
 
+## Install and Run
+
+RealMark is two Python files, `ripal.py` and `ripal_sim.py`, and needs Python 3.10 or newer and nothing else.
+`kindling bench` installs the signed release package and runs it for you:
+
+```bash
+kindling bench --url http://127.0.0.1:8000/v1 --model <served-model-name>
+```
+
+Pass `--python <interpreter>` when the default `python3` (`python` on Windows) is older than 3.10. Releases are
+cut by Release Please; each one is smoked with `kindling bench` on Linux x64/arm64, macOS arm64 and Windows x64.
+The optional card renderer in `skills/realmark/scripts` pins its own requirements in `requirements.txt`.
+
 ## RIPAL Tests
 
 The RIPAL tests are reasoning-independent, which means they do not measure an agent's general intelligence,
