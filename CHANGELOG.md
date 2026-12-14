@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.0.2](https://github.com/kindlingai/realmark/compare/v1.0.1...v1.0.2) (2026-12-14)
+
+
+### Bug Fixes
+
+* build RealMark from the Release Please manifest ([#14](https://github.com/kindlingai/realmark/issues/14)) ([d53a6dd](https://github.com/kindlingai/realmark/commit/d53a6dd05bc4f232747963a56b05a04c3a3ee352))
+
 ## [1.0.1](https://github.com/kindlingai/realmark/compare/v1.0.0...v1.0.1) (2026-12-14)
 
 
