@@ -45,7 +45,7 @@ def run_ripal(*args):
     return subprocess.run(
         [sys.executable, str(RIPAL), *map(str, args)],
         capture_output=True,
-        text=True,
+        encoding="utf-8",
         check=False,
     )
 

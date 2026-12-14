@@ -29,7 +29,7 @@ def strict_json(text):
 
 
 def run(cmd, **kwargs):
-    return subprocess.run(cmd, capture_output=True, text=True, timeout=600, **kwargs)
+    return subprocess.run(cmd, capture_output=True, encoding="utf-8", timeout=600, **kwargs)
 
 
 def bench(kindling, url, ripal, work, name, *extra):
