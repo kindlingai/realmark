@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.0.1](https://github.com/kindlingai/realmark/compare/v1.0.0...v1.0.1) (2026-12-14)
+
+
+### Bug Fixes
+
+* pin component delivery to a merged model-loader revision ([#12](https://github.com/kindlingai/realmark/issues/12)) ([2de2004](https://github.com/kindlingai/realmark/commit/2de20046e314385010c2bb1ee3e62f7e870a7eb9))
+
 ## 1.0.0 (2026-12-14)
 
 
