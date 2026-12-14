@@ -1,4 +1,4 @@
-# Keeps the release PR (CHANGELOG.md, version.txt) up to date. Merging it creates the vX.Y.Z tag and a draft GitHub
+# Keeps the changelog and release manifest up to date. Merging the release PR creates the vX.Y.Z tag and a draft GitHub
 # release. The release stays a draft until release.yml has built, smoked and attached the package; nothing is
 # visible as a release before then.
 name: release-please

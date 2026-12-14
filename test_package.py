@@ -36,8 +36,9 @@ class PackageTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.dir = Path(self.tmp.name)
-        self.src = self.dir / "src"  # a version.txt in the real tree must not matter here
+        self.src = self.dir / "src"
         self.src.mkdir()
+        (self.src / ".release-please-manifest.json").write_text('{".":"1.2.3"}', encoding="utf-8")
         for name in package.FILES:
             (self.src / name).write_bytes((ROOT / name).read_bytes())
         self.archive = package.build("1.2.3", self.dir / "dist", self.src)
@@ -58,10 +59,9 @@ class PackageTests(unittest.TestCase):
         with self.assertRaises(SystemExit):
             package.build("v1.2.3", self.dir / "bad", self.src)
 
-    def test_build_rejects_a_version_that_disagrees_with_version_txt(self):
-        (self.src / "version.txt").write_text("1.2.4\n", encoding="utf-8")
-        with self.assertRaises(SystemExit):
-            package.build("1.2.3", self.dir / "bad", self.src)
+    def test_build_rejects_a_version_that_disagrees_with_the_manifest(self):
+        with self.assertRaisesRegex(SystemExit, "says 1.2.3, not 1.2.4"):
+            package.build("1.2.4", self.dir / "bad", self.src)
 
     def test_check_rejects_a_changed_layout(self):
         def extra(members):

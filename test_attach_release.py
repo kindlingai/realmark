@@ -36,6 +36,7 @@ class AttachReleaseTests(unittest.TestCase):
         (self.fake / "gh").chmod(0o755)
         src = tmp / "src"
         src.mkdir()
+        (src / ".release-please-manifest.json").write_text('{".":"1.2.3"}', encoding="utf-8")
         for name in package.FILES:
             (src / name).write_bytes((ROOT / name).read_bytes())
         self.dist = tmp / "dist"

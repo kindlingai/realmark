@@ -4,7 +4,7 @@
 The archive is `realmark_<version>_any.tar.gz`: a flat, reproducible tarball holding exactly the files the CLI
 component manifest lists (`ripal.py`, `ripal_sim.py`), next to a SHA256SUMS file. Python standard library only.
 
-  package.py build   --version 0.1.0 --out dist     write the archive and SHA256SUMS
+  package.py build   --version X.Y.Z --out dist     package the release manifest version and write SHA256SUMS
   package.py check   ARCHIVE [--extract DIR]        reject anything but the exact layout
   package.py verify  DIR                            check every SHA256SUMS line against its file
   package.py digest  FILE                           print the file's sha256
@@ -14,6 +14,7 @@ import argparse
 import gzip
 import hashlib
 import io
+import json
 import re
 import stat
 import sys
@@ -38,9 +39,10 @@ def build(version, out, root=ROOT):
     """Writes the archive and SHA256SUMS to `out`. The same sources always give the same bytes."""
     if not VERSION.fullmatch(version):
         raise SystemExit(f"not a release version: {version!r}")
-    version_file = root / "version.txt"
-    if version_file.exists() and version_file.read_text(encoding="utf-8").strip() != version:
-        raise SystemExit(f"version.txt says {version_file.read_text(encoding='utf-8').strip()}, not {version}")
+    manifest = root / ".release-please-manifest.json"
+    expected = json.loads(manifest.read_text(encoding="utf-8"))["."]
+    if expected != version:
+        raise SystemExit(f"{manifest.name} says {expected}, not {version}")
     raw = io.BytesIO()
     with gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=0, compresslevel=9) as gz:
         with tarfile.open(fileobj=gz, mode="w", format=tarfile.USTAR_FORMAT) as tar:

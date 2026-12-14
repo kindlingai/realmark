@@ -43,7 +43,8 @@ jobs:
           peeled=$(git rev-parse "refs/tags/$TAG^{commit}")
           [ "$peeled" = "$GITHUB_SHA" ] || { echo "tag $TAG is $peeled, this run is $GITHUB_SHA" >&2; exit 1; }
           git merge-base --is-ancestor "$GITHUB_SHA" origin/main || { echo "$TAG is not on main" >&2; exit 1; }
-          [ "$(cat version.txt)" = "$version" ] || { echo "version.txt does not say $version" >&2; exit 1; }
+          jq -e --arg version "$version" '.["."] == $version' .release-please-manifest.json >/dev/null \
+            || { echo "release manifest does not say $version" >&2; exit 1; }
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
@@ -122,7 +123,7 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
-      - uses: kindlingai/model-loader/.github/actions/component@5829b56de73c528dfcfc71f719dd39276eaef07c
+      - uses: kindlingai/model-loader/.github/actions/component@b6b4be02eec5e3f6a4dc786a38e5396109947644
         with:
           phase: canary
           tag: ${{ needs.tag.outputs.tag }}
@@ -135,7 +136,7 @@ jobs:
     needs: [tag, canary]
     permissions:
       contents: read
-    uses: kindlingai/model-loader/.github/workflows/component-smoke.yml@5829b56de73c528dfcfc71f719dd39276eaef07c
+    uses: kindlingai/model-loader/.github/workflows/component-smoke.yml@b6b4be02eec5e3f6a4dc786a38e5396109947644
     with:
       version: ${{ needs.tag.outputs.version }}
 
