@@ -1,8 +1,0 @@
-{
-  "name": "realmark-ci-cli",
-  "private": true,
-  "description": "Pins the kindling CLI that the packaged RealMark is smoked with.",
-  "dependencies": {
-    "@kindlingai/cli": "0.4.7"
-  }
-}

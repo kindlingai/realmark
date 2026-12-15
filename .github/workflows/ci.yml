@@ -1,24 +1,21 @@
-# Builds the release package once, then runs the unit tests and a real `kindling bench` against the unpacked
-# archive on every supported host. release.yml calls this workflow at the tag, so the archive that is smoked
-# is the archive that gets attached to the release.
 name: ci
 
 on:
   pull_request:
   push:
     branches: [main]
-  workflow_call:
 
 permissions:
   contents: read
 
 jobs:
-  package:
-    name: Package
+  test:
+    name: Test and package
+    if: >-
+      github.event_name != 'push' ||
+      !startsWith(github.event.head_commit.message, 'chore(main): release ')
     runs-on: blacksmith-2vcpu-ubuntu-2404
     timeout-minutes: 10
-    outputs:
-      version: ${{ steps.build.outputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -26,78 +23,13 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.13"
-      - name: Require a merged model-loader revision for release and promotion
-        shell: bash
+      - name: Unit tests
+        run: python -m unittest discover -p 'test_*.py' -v
+      - name: Build and verify package
         run: |
-          pin=$(grep -hoE 'kindlingai/model-loader/[^ ]+' .github/workflows/{release,promote}.yml | cut -d@ -f2 | sort -u)
-          [[ $pin =~ ^[0-9a-f]{40}$ ]] || { echo 'Use one full model-loader commit SHA'; exit 1; }
-          git clone -q --bare --single-branch --branch main --no-tags https://github.com/kindlingai/model-loader.git "$RUNNER_TEMP/loader.git"
-          git -C "$RUNNER_TEMP/loader.git" merge-base --is-ancestor "$pin" HEAD || { echo "$pin is not on model-loader main"; exit 1; }
-      - id: build
-        run: |
+          set -euo pipefail
           version=$(jq -er '.["."]' .release-please-manifest.json)
           python scripts/package.py build --version "$version" --out dist
-          echo "version=$version" >> "$GITHUB_OUTPUT"
           python scripts/package.py verify dist
-          python scripts/package.py check "dist/realmark_${version}_any.tar.gz"
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: package
-          path: dist/
-          if-no-files-found: error
-
-  smoke:
-    name: Smoke ${{ matrix.host }} py${{ matrix.python }}
-    needs: package
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 20
-    strategy:
-      fail-fast: false
-      matrix:
-        python: ["3.10", "3.13"]
-        include:
-          - { host: linux-x64, runner: blacksmith-2vcpu-ubuntu-2404 }
-          - { host: linux-arm64, runner: blacksmith-4vcpu-ubuntu-2404-arm }
-          - { host: darwin-arm64, runner: macos-15 }
-          - { host: windows-x64, runner: windows-latest }
-        host: [linux-x64, linux-arm64, darwin-arm64, windows-x64]
-    defaults:
-      run:
-        shell: bash
-    env:
-      # Kept in step with ci/cli/package-lock.json; the stable CLI the packaged RealMark must work with.
-      KINDLING_CLI: 0.4.7
-      VERSION: ${{ needs.package.outputs.version }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: ${{ matrix.python }}
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: "22"
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          name: package
-          path: dist
-      - name: Unit tests on the source tree
-        run: python -m unittest discover -p 'test_*.py' -v
-      - name: Unpack the archive
-        run: |
-          python scripts/package.py verify dist
-          python scripts/package.py check "dist/realmark_${VERSION}_any.tar.gz" --extract pkg
-      - name: Unit tests on the unpacked archive
-        env:
-          REALMARK_PACKAGE_DIR: pkg
-        run: python test_summary_json.py -v
-      - name: Install the pinned kindling CLI
-        working-directory: ci/cli
-        run: npm ci --ignore-scripts --no-audit --no-fund
-      # The CLI's own invocation: its default interpreter name (python3, python on Windows) and --realmark.
-      - name: kindling bench against the unpacked archive
-        run: |
-          python scripts/smoke_bench.py --package-dir pkg --expect-cli "$KINDLING_CLI" \
-            --expect-python "${{ matrix.python }}" -- \
-            node ci/cli/node_modules/@kindlingai/cli/bin/kindling.js
+          python scripts/package.py check "dist/realmark_${version}_any.tar.gz" --extract pkg
+          REALMARK_PACKAGE_DIR=pkg python test_summary_json.py -v

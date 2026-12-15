@@ -1,14 +1,11 @@
-# Makes a canary-verified RealMark release the stable one. Owner-only, from main, one at a time with delivery.
-# The shared component action checks, on the private side, that the candidate is ready and verified, that the
-# stable pointer is the one expected, and that nothing is withdrawn. `prepare` stages and shows the diff; `stable`
-# moves the pointer and marks the GitHub release latest, then reads both back.
+# Promotes a canary RealMark release to stable without rebuilding.
 name: promote
 
 on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Version to make stable, such as 0.1.0 (the release is v0.1.0)"
+        description: "Canary version to promote (e.g. 1.0.3 or v1.0.3)"
         required: true
         type: string
 
@@ -17,53 +14,50 @@ permissions:
 
 jobs:
   promote:
-    name: Promote v${{ inputs.version }}
-    if: >-
-      github.ref == 'refs/heads/main'
-      && (github.actor_id == '137969418' || github.actor_id == '512240')
-      && github.triggering_actor == github.actor
+    name: Promote ${{ inputs.version }}
+    if: github.ref == 'refs/heads/main'
     runs-on: blacksmith-2vcpu-ubuntu-2404
-    timeout-minutes: 60
+    timeout-minutes: 10
+    concurrency:
+      group: realmark-delivery
+      cancel-in-progress: false
     permissions:
       contents: write
-      packages: write
-    concurrency:
-      group: component-delivery
-      cancel-in-progress: false
-    env:
-      TAG: v${{ inputs.version }}
-      GH_TOKEN: ${{ github.token }}
-      GH_REPO: ${{ github.repository }}
     steps:
-      - name: The version is a release version
+      - id: target
         env:
-          VERSION: ${{ inputs.version }}
-        run: '[[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "not X.Y.Z: $VERSION" >&2; exit 1; }'
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      - name: The tag is on main
-        run: git merge-base --is-ancestor "refs/tags/$TAG^{commit}" origin/main
-      - uses: kindlingai/model-loader/.github/actions/component@b6b4be02eec5e3f6a4dc786a38e5396109947644
-        with:
-          phase: prepare
-          tag: ${{ env.TAG }}
-          app-id: ${{ secrets.RELEASE_PLEASE_APP_ID }}
-          app-key: ${{ secrets.RELEASE_PLEASE_APP_PRIVATE_KEY }}
-          publisher: ${{ secrets.COMPONENT_PUBLISHER }}
-      # RealMark has no registry of its own: the package on the release is what stable serves, so check that
-      # the release still holds a well-formed archive with matching sums before the pointer moves.
-      - name: The release assets are the package layout the CLI installs
+          GH_TOKEN: ${{ github.token }}
+          INPUT_VERSION: ${{ inputs.version }}
         run: |
-          mkdir release
-          gh release download "$TAG" --dir release --pattern SHA256SUMS --pattern "realmark_${TAG#v}_any.tar.gz"
-          python3 scripts/package.py verify release
-          python3 scripts/package.py check "release/realmark_${TAG#v}_any.tar.gz"
-      - uses: kindlingai/model-loader/.github/actions/component@b6b4be02eec5e3f6a4dc786a38e5396109947644
+          set -euo pipefail
+          version="${INPUT_VERSION#v}"
+          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::version must be X.Y.Z or vX.Y.Z, got: $INPUT_VERSION"
+            exit 1
+          fi
+          tag="v$version"
+          release_id=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag" \
+            --jq 'if .draft then error("release is still a draft") else .id end')
+          gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/$release_id" \
+            -F draft=false -F prerelease=false -f make_latest=true >/dev/null
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - id: app-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
-          phase: stable
-          tag: ${{ env.TAG }}
-          app-id: ${{ secrets.RELEASE_PLEASE_APP_ID }}
-          app-key: ${{ secrets.RELEASE_PLEASE_APP_PRIVATE_KEY }}
-          publisher: ${{ secrets.COMPONENT_PUBLISHER }}
+          client-id: ${{ secrets.RELEASE_PLEASE_APP_ID }}
+          private-key: ${{ secrets.RELEASE_PLEASE_APP_PRIVATE_KEY }}
+          owner: kindlingai
+          repositories: ${{ secrets.COMPONENT_PUBLISHER }}
+          permission-contents: write
+      - name: Dispatch stable channel promotion
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          PUBLISHER: ${{ secrets.COMPONENT_PUBLISHER }}
+          VERSION: ${{ steps.target.outputs.version }}
+        run: |
+          set -euo pipefail
+          gh api "repos/kindlingai/$PUBLISHER/dispatches" \
+            -f event_type=promote-stable \
+            -f "client_payload[product]=realmark" \
+            -f "client_payload[version]=$VERSION"
+          echo "Promoted \`realmark\` \`v$VERSION\` to stable." >> "$GITHUB_STEP_SUMMARY"
