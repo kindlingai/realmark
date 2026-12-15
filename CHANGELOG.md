@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.0.3](https://github.com/kindlingai/realmark/compare/v1.0.2...v1.0.3) (2026-12-15)
+
+
+### Bug Fixes
+
+* **ci:** simplify realmark canary release and promote workflows ([#16](https://github.com/kindlingai/realmark/issues/16)) ([3794bbd](https://github.com/kindlingai/realmark/commit/3794bbd78295ef47636cd5224a73c497e6644ab0))
+
 ## [1.0.2](https://github.com/kindlingai/realmark/compare/v1.0.1...v1.0.2) (2026-12-14)
 
 
