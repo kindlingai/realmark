@@ -28,6 +28,7 @@ except ImportError as exc:
 
 ANSI_RE = re.compile(r"\x1b\[([0-9;]*)m")
 DEFAULT_RIPAL = pathlib.Path(__file__).resolve().parents[3] / "ripal.py"
+REPO_URL = "github.com/kindlingai/realmark"
 
 
 def extract_card_lines(raw: str) -> str:
@@ -200,6 +201,18 @@ CARD_CSS = """
   .br { display: inline-block; width: 1ch; text-align: center; }
   .br-default { color: #ff7019; }
   .bx { color: #92897b; }
+  .foot {
+    background: #231f1c;
+    border-top: 1px solid #35302c;
+    padding: 8px 22px;
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    color: #92897b;
+    font-size: 12px;
+    font-family: "DejaVu Sans Mono", "Liberation Mono", ui-monospace, monospace;
+    letter-spacing: 0.02em;
+  }
 """
 
 
@@ -248,6 +261,7 @@ def main() -> None:
       }
       .page:last-child { page-break-after: auto; break-after: auto; }
       pre { font-size: 12.6px; }
+      .foot { padding: 6px 22px; font-size: 11px; }
     """
 
     with sync_playwright() as p:
@@ -265,6 +279,7 @@ def main() -> None:
                 <span class="badge">{html.escape(args.badge)}</span>
               </div>
               <pre>{body_html}</pre>
+              <div class="foot">{REPO_URL}</div>
             </div>"""
 
             png_doc = f"<!doctype html><html><head><meta charset='utf-8'><style>{CARD_CSS}</style></head><body>{card_div}</body></html>"
