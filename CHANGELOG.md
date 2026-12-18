@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.1.0](https://github.com/kindlingai/realmark/compare/v1.0.3...v1.1.0) (2026-12-18)
+
+
+### Features
+
+* **render:** add github.com/kindlingai/realmark footer to rendered cards ([#19](https://github.com/kindlingai/realmark/issues/19)) ([40f11c7](https://github.com/kindlingai/realmark/commit/40f11c79281d3a60dcc4fe9c9926e349475378e7))
+
 ## [1.0.3](https://github.com/kindlingai/realmark/compare/v1.0.2...v1.0.3) (2026-12-15)
 
 
