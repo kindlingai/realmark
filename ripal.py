@@ -577,6 +577,23 @@ def visible_timing(visible, started, source):
 BUFFERED_TOKENS_PER_CHUNK = 64
 BUFFERED_TOKENS_PER_SECOND = 5000
 
+# Speculative verify passes and OpenAI SSE tool-call headers (name frame + first argument delta) legitimately flush a
+# small group of chunks from one model step (< 1 ms apart), whereas a batching network proxy dumps many chunks per
+# socket flush. Both still time decode past the first burst.
+STEP_BURST_MAX_CHUNKS = 16
+STEP_BURST_MAX_TOKENS = 16
+
+
+def multi_token_step_burst(timing):
+    head = timing.get("first_burst_chunks") or 0
+    bursts = timing.get("bursts") or 0
+    chunks = timing.get("visible_chunks") or 0
+    tokens = timing.get("output_tokens") or 0
+    if timing.get("buffered") or head <= 1 or bursts < 2:
+        return False
+    return (head <= STEP_BURST_MAX_CHUNKS and chunks / bursts <= STEP_BURST_MAX_CHUNKS
+            and tokens / bursts <= STEP_BURST_MAX_TOKENS)
+
 
 def stream_buffered(timing, output_tokens):
     if not output_tokens or output_tokens <= 1:
@@ -1674,10 +1691,17 @@ def result_card(report, width=98):
         for line in textwrap.wrap(f"Max tokens: {runaways} measured {replies} on to max_tokens without thinking and "
                                   f"{counts}.", width=width - 4):
             add(line)
-    bursty = sum(1 for t in timed if not t.get("buffered") and (t.get("first_burst_chunks") or 0) > 1)
-    if bursty:
-        for line in textwrap.wrap(f"Decode: {bursty} of {len(timed)} replies arrived in network bursts, so decode is "
-                                  "timed from the end of each reply's first burst.", width=width - 4):
+    bursty = [t for t in timed if not t.get("buffered") and (t.get("first_burst_chunks") or 0) > 1]
+    step_bursts = sum(1 for t in bursty if multi_token_step_burst(t))
+    net_bursts = len(bursty) - step_bursts
+    if step_bursts:
+        for line in textwrap.wrap(f"Decode: {step_bursts} of {len(timed)} replies streamed multi-chunk decode steps "
+                                  "(speculative verify or tool-call headers), so decode is timed past each reply's "
+                                  "first step.", width=width - 4):
+            add(line)
+    if net_bursts:
+        for line in textwrap.wrap(f"Decode: {net_bursts} of {len(timed)} replies arrived in network bursts, so decode "
+                                  "is timed from the end of each reply's first burst.", width=width - 4):
             add(line)
     while body and not body[-1]:
         body.pop()
