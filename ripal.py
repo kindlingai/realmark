@@ -1796,12 +1796,26 @@ class ContextLimitReached(Exception):
     pass
 
 
+def tokenize_urls(base_url):
+    base = base_url.rstrip("/")
+    root = base[:-3] if base.endswith("/v1") else base
+    urls = [root + "/tokenize"]
+    if base + "/tokenize" not in urls:
+        urls.append(base + "/tokenize")
+    return urls
+
+
 class ContextBudget:
+    # Conservative floor applied to observed UTF-8 bytes/token when no /tokenize endpoint is available.
+    CALIBRATED_BPT_SAFETY = 0.85
+    MAX_CALIBRATED_BPT = 6.0
+
     def __init__(self, client, tools, output_tokens, margin=128):
         self.client, self.tools = client, tools
         self.limit = getattr(client, "context_window", None)
         self.output_tokens, self.margin = output_tokens, margin
         self.tokenizer_available = None
+        self._calibration_attempted = False
         self.source = "server tokenizer"
         self.peak_prompt = 0
         self.peak_reserved = 0
@@ -1809,13 +1823,36 @@ class ContextBudget:
         # count those messages exactly and estimate just the newer ones.
         self.counted = None
 
+    def bytes_per_token(self):
+        return getattr(self.client, "_calibrated_bpt", None) or 1.0
+
+    def _record_bpt(self, messages, prompt_tokens):
+        if prompt_tokens < 32:
+            return
+        raw_bytes = len(json.dumps({"messages": messages, "tools": self.tools}, ensure_ascii=False).encode())
+        safe_bpt = min(self.MAX_CALIBRATED_BPT, max(1.0, self.CALIBRATED_BPT_SAFETY * raw_bytes / prompt_tokens))
+        prev = getattr(self.client, "_calibrated_bpt", None)
+        try:
+            self.client._calibrated_bpt = safe_bpt if prev is None else min(prev, safe_bpt)
+        except AttributeError:
+            pass
+        if self.bytes_per_token() > 1.0:
+            self.source = "calibrated UTF-8 size estimate (from prompt_tokens)"
+
+    def _fallback_estimate(self, messages):
+        bpt = self.bytes_per_token()
+        self.source = ("calibrated UTF-8 size estimate (from prompt_tokens)" if bpt > 1.0
+                       else "conservative UTF-8 size estimate (tokenizer unavailable)")
+        encoded = json.dumps({"messages": messages, "tools": self.tools}, ensure_ascii=False).encode()
+        return math.ceil(len(encoded) / bpt) + 32 * len(messages) + 128
+
     def count(self, messages):
         if self.counted is not None:
             prefix, exact = self.counted
             if len(prefix) <= len(messages) and messages[:len(prefix)] == prefix:
                 # The tokenizer runs inside the measured time, so it is skipped while this bound fits.
-                bound = exact + self.size_estimate(messages[len(prefix):])
-                if bound + self.output_tokens + self.margin <= self.limit:
+                bound = exact + self.size_estimate(messages[len(prefix):], self.bytes_per_token())
+                if not self.limit or bound + self.output_tokens + self.margin <= self.limit:
                     return bound
         if self.tokenizer_available is not False and hasattr(self.client, "count_prompt_tokens"):
             try:
@@ -1843,23 +1880,36 @@ class ContextBudget:
                         control.terminate("overload", "HTTP 429 from tokenizer endpoint")
                         raise RunCancelled(control.reason)
                 self.tokenizer_available = False
-        self.source = "conservative UTF-8 size estimate (tokenizer unavailable)"
-        encoded = json.dumps({"messages": messages, "tools": self.tools}, ensure_ascii=False).encode()
-        return len(encoded) + 32 * len(messages) + 128
+        est = self._fallback_estimate(messages)
+        if (self.limit and est + self.output_tokens + self.margin > self.limit and not self._calibration_attempted
+                and messages and hasattr(self.client, "calibrate_prompt_tokens")):
+            self._calibration_attempted = True
+            anchor = messages[:1]
+            prompt = self.client.calibrate_prompt_tokens(anchor)
+            if isinstance(prompt, int) and not isinstance(prompt, bool) and prompt > 0:
+                self._record_bpt(anchor, prompt)
+                if self.counted is None or prompt >= self.counted[1]:
+                    self.counted = (json.loads(json.dumps(anchor)), prompt)
+                if len(anchor) < len(messages):
+                    return prompt + self.size_estimate(messages[len(anchor):], self.bytes_per_token())
+                return prompt
+        return self._fallback_estimate(messages)
 
     def observe(self, messages, usage):
         """Without a server tokenizer, a response's prompt_tokens is the server's own count of the messages sent."""
         prompt = (usage or {}).get("prompt_tokens")
         if self.tokenizer_available is not False or not isinstance(prompt, int) or isinstance(prompt, bool) or prompt <= 0:
             return
+        self._record_bpt(messages, prompt)
         # A conversation only grows. A smaller count may leave out cached tokens, so it is not used.
         if self.counted is None or prompt >= self.counted[1]:
             self.counted = (json.loads(json.dumps(messages)), prompt)
 
     @staticmethod
-    def size_estimate(messages):
-        """A conservative token count for messages: their UTF-8 size plus 32 per message."""
-        return len(json.dumps(messages, ensure_ascii=False).encode()) + 32 * len(messages)
+    def size_estimate(messages, bytes_per_token=1.0):
+        """A conservative token count for messages: their UTF-8 size divided by calibrated bytes/token plus 32/msg."""
+        raw = len(json.dumps(messages, ensure_ascii=False).encode())
+        return math.ceil(raw / max(1.0, bytes_per_token)) + 32 * len(messages)
 
     def check(self, messages, label="request"):
         if not self.limit:
@@ -2829,14 +2879,46 @@ class Client:
                                             "messages": [{"role": "user", "content": text}]}, timeout)
 
     def count_prompt_tokens(self, messages):
-        root = self.base_url[:-3] if self.base_url.endswith("/v1") else self.base_url
         body = {"model": self.model, "messages": messages, "tools": TOOLS, "add_generation_prompt": True}
         for key in ("chat_template_kwargs", "chat_template"):
             if key in self.extra:
                 body[key] = self.extra[key]
-        result = self.json_request(root + "/tokenize", body)
-        count = result.get("count")
-        return count if count is not None else len(result["tokens"])
+        cached_url = getattr(self, "_tokenize_url", None)
+        candidates = [cached_url] if cached_url else tokenize_urls(self.base_url)
+        last_exc = None
+        for url in candidates:
+            try:
+                result = self.json_request(url, body)
+                count = result.get("count") if isinstance(result, dict) else None
+                tokens = count if count is not None else len((result or {}).get("tokens") or [])
+                if isinstance(tokens, int) and not isinstance(tokens, bool) and tokens > 0:
+                    self._tokenize_url = url
+                    return tokens
+                last_exc = ValueError("Invalid token count")
+            except HTTPError as exc:
+                last_exc = exc
+                if exc.code == 429:
+                    raise
+            except Exception as exc:
+                last_exc = exc
+        raise last_exc or ValueError("Tokenizer unavailable")
+
+    def calibrate_prompt_tokens(self, messages):
+        extra = {k: v for k, v in self.extra.items() if k != "max_completion_tokens"}
+        body = {**extra, "model": self.model, "messages": messages, "tools": TOOLS,
+                "tool_choice": "auto", "max_tokens": 1, "stream": False}
+        try:
+            control = getattr(self, "control", None)
+            op = lambda: self.json_request(self.url, body)
+            resp = control.call(op, self.timeout, "tokenizer calibration") if control else op()
+            return ((resp or {}).get("usage") or {}).get("prompt_tokens")
+        except HTTPError as exc:
+            if exc.code == 429 and getattr(self, "control", None):
+                self.control.terminate("overload", "HTTP 429 during prompt_tokens calibration")
+                raise RunCancelled(self.control.reason)
+            return None
+        except Exception:
+            return None
 
     def complete(self, messages, stage, config, cancel_control=None, on_chunk=None):
         body = {"max_tokens": config.max_tokens, **self.extra,
@@ -3869,6 +3951,20 @@ class ProbeClient:
         request = urllib.request.Request(url, json.dumps(body).encode(), self._headers())
         return self._send(request)
 
+    def tokenize(self, body):
+        cached_url = getattr(self, "_tokenize_url", None)
+        candidates = [cached_url] if cached_url else tokenize_urls(self.client.base_url)
+        last = (None, None)
+        for url in candidates:
+            status, resp = self.post(url, body)
+            last = (status, resp)
+            count = resp.get("count", len(resp.get("tokens") or [])) if isinstance(resp, dict) else 0
+            if status == 200 and isinstance(count, int) and not isinstance(count, bool) and count > 0:
+                self._tokenize_url = url
+                self.client._tokenize_url = url
+                return status, resp, count
+        return last[0], last[1], 0
+
     def _send(self, request, stream=False):
         for attempt in range(self.ATTEMPTS):
             result = self._attempt(request, stream)
@@ -3977,9 +4073,8 @@ def probe_api(probe, state, record):
         else:
             record("Models", "warn", "no context limit", "no context limit; RealMark needs --context-window")
 
-    status, body = probe.post(probe.root + "/tokenize", {"model": probe.client.model, "messages": ok_reply,
-                                                         "add_generation_prompt": True})
-    count = body.get("count", len(body.get("tokens") or [])) if isinstance(body, dict) else 0
+    status, body, count = probe.tokenize({"model": probe.client.model, "messages": ok_reply,
+                                          "add_generation_prompt": True})
     facts["tokenize"] = status == 200 and count > 0
     if facts["tokenize"]:
         record("Tokenize", "ok", "works", f"{count} tokens for the OK prompt")
@@ -4141,10 +4236,9 @@ def probe_tokens(probe, facts, text):
     def count(content):
         messages = [{"role": "user", "content": content}]
         if facts.get("tokenize"):
-            status, body = probe.post(probe.root + "/tokenize", {"model": probe.client.model, "messages": messages,
-                                                                 "add_generation_prompt": True})
-            return (body.get("count", len(body.get("tokens") or [])) if status == 200 and isinstance(body, dict)
-                    else None)
+            status, _, tok_count = probe.tokenize({"model": probe.client.model, "messages": messages,
+                                                   "add_generation_prompt": True})
+            return tok_count if status == 200 and tok_count > 0 else None
         status, body, _ = probe.chat(messages, max_tokens=1)
         return reply_parts(body)[2].get("prompt_tokens") if status == 200 else None
     full, empty = count(text), count("")
