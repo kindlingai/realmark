@@ -2216,9 +2216,33 @@ def submission_credit(fixture, name, supplied):
     return similarity * (1 if kind is None else RECORD_ERROR_CREDIT), similarity
 
 
+def infer_cache_block_size(cached, prev_prompts=None):
+    """Block granularity of positive `cached_tokens` hits, including caches that hold back a fixed sliding-window
+    or tail offset `W` (`cached = k * B - W`, where raw GCD collapses to `gcd(B, W)` while hit-to-hit deltas step by `B`)."""
+    values = [c for c in cached if isinstance(c, int) and c > 0]
+    unique = sorted(set(values))
+    if len(unique) < 2:
+        return None
+    raw = math.gcd(*unique)
+    delta = math.gcd(*(b - unique[0] for b in unique[1:]))
+    pow2_delta = delta & -delta
+    if raw > pow2_delta >= 16 and raw % pow2_delta == 0:
+        return pow2_delta
+    if pow2_delta >= 16 and pow2_delta > raw and (len(unique) >= 3 or len(values) > len(unique)):
+        if prev_prompts and len(prev_prompts) == len(values):
+            tails = [p - c for p, c in zip(prev_prompts, values) if isinstance(p, int) and p >= c]
+            if tails and raw >= 16 and min(tails) + min(12, raw // 2) < raw:
+                return raw
+        elif raw >= 16 and (raw & (raw - 1)) == 0:
+            return raw
+        return pow2_delta
+    return raw
+
+
 def session_diagnostics(raw, transform):
     notes = []
     block_counts = []
+    block_prev_prompts = []
     block_lanes = set()
     tolerance = raw.get('config', {}).get('parameters', {}).get('ratio_tolerance', .15)
     for level, profile in raw.get('runs', {}).items():
@@ -2264,6 +2288,7 @@ def session_diagnostics(raw, transform):
                 prompt = usage.get('prompt_tokens')
                 if isinstance(cached, int) and cached > 0:
                     block_counts.append(cached)
+                    block_prev_prompts.append(last_prompt)
                     block_lanes.add(c)
                 if isinstance(cached, int) and isinstance(prompt, int):
                     if last_prompt is not None and last_prompt >= CACHE_MISS_MIN_PROMPT:
@@ -2353,7 +2378,7 @@ def session_diagnostics(raw, transform):
         if findings['pressure']:
             notes.append({'lanes': [c], 'columns': ['prefill', 'time'], 'text': f"C={c} cache pressure suspected: repeated cache-hit collapses with ≥3× time to first output ({', '.join(findings['pressure'])}). Queueing can also cause this; server metrics are needed to confirm thrashing."})
     if len(block_counts) >= 3 and len(set(block_counts)) >= 2:
-        granularity = math.gcd(*block_counts)
+        granularity = infer_cache_block_size(block_counts, block_prev_prompts) or 0
         if 128 <= granularity <= 65536 and granularity & (granularity - 1) == 0:
             notes.append({'lanes': sorted(block_lanes), 'columns': ['fixed'], 'text': f'Cache hits align to {granularity:,}-token units (inferred). Partial-block tails may be re-prefilled.'})
     return notes
@@ -4039,6 +4064,7 @@ def probe_api(probe, state, record):
                                  tools=[PROBE_WORD_TOOL], tool_choice="auto")
     message, finish, _ = reply_parts(body)
     call = tool_call_of(message)
+    auto_tool_ok = False
     if status != 200:
         record("Tool call (auto)", "fail", http_label(status), str(body)[:160])
     elif finish == "length":
@@ -4048,18 +4074,20 @@ def probe_api(probe, state, record):
     elif call[1] is None:
         record("Tool call (auto)", "warn", "invalid JSON", call[2][:160])
     else:
+        auto_tool_ok = True
         record("Tool call (auto)", "ok", "valid call", f"{call[0]}({json.dumps(call[1])})")
 
     status, body, _ = probe.chat(ok_reply, tools=[PROBE_WORD_TOOL],
                                  tool_choice={"type": "function", "function": {"name": "report_word"}})
     call = tool_call_of(reply_parts(body)[0])
     facts["forced_tool_choice"] = status == 200 and bool(call)
+    missed_level = "warn" if getattr(probe.client, "forced_tool_choice", False) or not auto_tool_ok else "info"
     if facts["forced_tool_choice"]:
         record("Forced tool choice", "ok", "honoured", "the reply called the forced tool")
     elif status in (400, 422):
-        record("Forced tool choice", "warn", f"rejected ({status})", "--forced-tool-choice true will not work")
+        record("Forced tool choice", missed_level, f"rejected ({status})", "--forced-tool-choice true will not work")
     elif status == 200:
-        record("Forced tool choice", "warn", "ignored", "the reply did not call the forced tool")
+        record("Forced tool choice", missed_level, "ignored", "the reply did not call the forced tool")
     else:
         record("Forced tool choice", "warn", http_label(status), "a server error, so support is unknown")
 
@@ -4380,25 +4408,25 @@ def probe_cache(probe, state, test, config, block_test):
 
 
 def probe_block_size(probe, state, test):
-    """A conversation growing past at least one block boundary: cache hits land on block multiples, and their
-    greatest common divisor is the block. 16K tokens plus 6 steps of 1,800 crosses an 8K block's boundary at 24,576."""
+    """A conversation growing past at least one block boundary: cache hits land on block multiples (or block multiples
+    minus a constant window holdback), and their step-to-step divisor is the block. 16K tokens plus 6 steps of 1,800
+    crosses an 8K block's boundary at 24,576."""
     run = test("Block size", 6)
     messages = [probe_prefix(probe, state, min(16384, probe_size_cap(state)), "block")]
-    cached = []
+    cached, prev_prompts, last_prompt = [], [], None
     for step in range(6):
         messages = messages + [{"role": "user", "content": probe_text(probe, state, 1800, f"block{step}")
                                 + " Reply with exactly OK."}]
         result = probe_timed(probe, messages, max_tokens=16)
         if result.get("cached"):
             cached.append(result["cached"])
+            prev_prompts.append(last_prompt)
+        last_prompt = result.get("prompt")
         messages = messages + [{"role": "assistant", "content": "OK"}]
         run.step(f"{len(cached)} hits")
-    block = 0
-    for value in cached:
-        block = math.gcd(block, value)
-    measured = block if block and len(set(cached)) >= 2 else None
+    measured = infer_cache_block_size(cached, prev_prompts)
     state.facts["cache_block"] = measured
-    run.finish(f"{block:,} tokens" if measured else "no hits to measure" if not cached
+    run.finish(f"{measured:,} tokens" if measured else "no hits to measure" if not cached
                else f"at most {cached[0]:,} tokens")
     return measured
 
