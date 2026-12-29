@@ -4269,14 +4269,20 @@ def side_question(probe, state, tokens, label):
 
 
 def probe_condition(state, name, results, expected_cached):
-    """Saves one probe condition: its requests' token counts and first-output times. Without cached_tokens, the
-    cached count is the prefix the condition primed."""
+    """Saves one probe condition: its fastest request's token counts and all repeats' first-output times. Without
+    cached_tokens, the cached count is the prefix the condition primed."""
     good = [r for r in results if r.get("status") == 200 and r.get("first_output") is not None and r.get("prompt")]
     if not good:
         return None
+    fastest = min(good, key=lambda r: r["first_output"])
     reported = [r["cached"] for r in good if r.get("cached") is not None]
-    prompt = round(median([r["prompt"] for r in good]))
-    cached = round(median(reported)) if reported else min(expected_cached, prompt)
+    prompt = fastest["prompt"]
+    if fastest.get("cached") is not None:
+        cached = min(max(fastest["cached"], 0), prompt)
+    elif reported:
+        cached = min(max(round(median(reported)), 0), prompt)
+    else:
+        cached = min(max(expected_cached, 0), prompt)
     condition = {"name": name, "prompt": prompt, "cached": cached, "fresh": prompt - cached,
                  "cached_reported": bool(reported), "times": [r["first_output"] for r in good]}
     state.facts.setdefault("conditions", []).append(condition)
